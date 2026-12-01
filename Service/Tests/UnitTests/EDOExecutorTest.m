@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+#import <Foundation/Foundation.h>
 #import <XCTest/XCTest.h>
 
 #import "Service/Sources/EDOExecutor.h"
@@ -169,6 +170,58 @@
   });
   [self waitForExpectationsWithTimeout:0.1 * numRuns * (numThreadsHighQos + numThreadsLowQos)
                                handler:nil];
+}
+
+- (void)testExecutorLoopDrainsAutoreleasePoolPerNestedMessage {
+  NS_VALID_UNTIL_END_OF_SCOPE dispatch_queue_t queue = [self testQueue];
+  EDOExecutor *executor = [[EDOExecutor alloc] initWithQueue:queue];
+  __block __weak NSObject *weakObject = nil;
+
+  dispatch_sync(queue, ^{
+    @autoreleasepool {
+      [executor loopWithBlock:^{
+        XCTAssertTrue([executor
+            handleBlock:^{
+              NSObject *object = [[NSObject alloc] init];
+              weakObject = object;
+              CFAutorelease(CFBridgingRetain(object));
+            }
+                  error:nil]);
+      }];
+      // Verify the nested message drained its autorelease pool before returning, while the outer
+      // autorelease pool around -loopWithBlock: is still active.
+      XCTAssertNil(weakObject);
+    }
+  });
+}
+
+- (void)testExecutorHandleBlockDrainsAutoreleasePoolOnSerialQueue {
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+      DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_NEVER);
+  NSString *queueName = [NSString stringWithFormat:@"com.google.edo.Executor[%@]", self.name];
+  NS_VALID_UNTIL_END_OF_SCOPE dispatch_queue_t queue =
+      dispatch_queue_create(queueName.UTF8String, attr);
+  EDOExecutor *executor = [[EDOExecutor alloc] initWithQueue:queue];
+  __block __weak NSObject *weakObject = nil;
+  XCTestExpectation *expectDrained =
+      [self expectationWithDescription:@"Autorelease pool drained on serial queue."];
+
+  XCTAssertTrue([executor
+      handleBlock:^{
+        NSObject *object = [[NSObject alloc] init];
+        weakObject = object;
+        CFAutorelease(CFBridgingRetain(object));
+        // Enqueue the assertion on the same serial queue while this block is still running so
+        // libdispatch runs both blocks back-to-back on the same worker thread without draining the
+        // thread's autorelease pool in between.
+        dispatch_async(queue, ^{
+          XCTAssertNil(weakObject);
+          [expectDrained fulfill];
+        });
+      }
+            error:nil]);
+
+  [self waitForExpectations:@[ expectDrained ] timeout:1.0];
 }
 
 #pragma mark - Test helper methods

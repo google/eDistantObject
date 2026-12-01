@@ -494,8 +494,8 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
   // This handler block will be executed recursively by calling itself at the end of the
   // block in order to accept new request after last one is executed.
   // It is the strong reference of @c weakHandlerBlock above.
-  EDOChannelReceiveHandler receiveHandler = ^(id<EDOChannel> targetChannel, NSData *data,
-                                              NSError *error) {
+  EDOChannelReceiveHandler receiveHandlerBody = ^(id<EDOChannel> targetChannel, NSData *data,
+                                                  NSError *error) {
     EDOChannelReceiveHandler strongHandlerBlock = weakHandlerBlock;
     EDOHostService *strongSelf = weakSelf;
     NSException *exception;
@@ -572,7 +572,9 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
         dispatch_queue_t executionQueue = strongSelf.executionQueue;
         if (executionQueue) {
           dispatch_async(executionQueue, ^{
-            [EDOObjectReleaseRequest requestHandler](request, weakSelf);
+            @autoreleasepool {
+              [EDOObjectReleaseRequest requestHandler](request, weakSelf);
+            }
           });
         } else {
           [EDOObjectReleaseRequest requestHandler](request, strongSelf);
@@ -608,6 +610,12 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
     // Channel will be released and invalidated if service becomes invalid. So the
     // recursive block will eventually finish after service is invalid.
   };
+  EDOChannelReceiveHandler receiveHandler =
+      ^(id<EDOChannel> targetChannel, NSData *data, NSError *error) {
+        @autoreleasepool {
+          receiveHandlerBody(targetChannel, data, error);
+        }
+      };
   // Move the receiveHandler block to the heap by explicitly copying before assigning it to the
   // weak pointer as in the latest clang compiler, it's possible the weak pointer can be invalid if
   // the block hasn't been moved to the heap in time.
