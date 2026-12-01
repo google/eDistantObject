@@ -464,9 +464,7 @@ static const NSInteger kLargeArraySize = 1000;
 - (int)returnPlus10AndAsyncExecuteBlock:(EDOTestDummyInTest *)dummyInTest {
   // Dispatch to the background queue to invoke the remote method to avoid the deadlock.
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-    @autoreleasepool {
-      [dummyInTest invokeBlock];
-    }
+    [dummyInTest invokeBlock];
   });
   return self.value + 10;
 }

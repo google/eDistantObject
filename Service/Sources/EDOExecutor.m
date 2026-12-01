@@ -74,9 +74,7 @@
     if (!message) {
       break;
     }
-    @autoreleasepool {
-      [message executeBlock];
-    }
+    [message executeBlock];
   }
 
   dispatch_sync(self.isolationQueue, ^{
@@ -102,9 +100,7 @@
     dispatch_queue_t executionQueue = self.executionQueue;
     if (executionQueue) {
       dispatch_async(executionQueue, ^{
-        @autoreleasepool {
-          [message executeBlock];
-        }
+        [message executeBlock];
       });
     } else {
       if (errorOrNil) {

@@ -20,10 +20,8 @@
 #import "Channel/Sources/EDOHostPort.h"
 #import "Service/Sources/EDOClientService+Private.h"
 #import "Service/Sources/EDOClientService.h"
-#import "Service/Sources/EDOExecutor.h"
 #import "Service/Sources/EDOHostNamingService.h"
 #import "Service/Sources/EDOHostService+Private.h"
-#import "Service/Sources/EDOMethodSignatureMessage.h"
 #import "Service/Sources/EDOObject+Private.h"
 #import "Service/Sources/EDOObject.h"
 #import "Service/Sources/EDOObjectMessage.h"
@@ -898,42 +896,6 @@ static NSString *const kTestServiceName = @"com.google.edotest.service";
     XCTAssertEqualObjects([e reason], expectedReason);
   } @finally {
     [hostService invalidate];
-  }
-}
-
-- (void)testNestedIncomingRequestDoesNotPinLocalObjectInOuterAutoreleasePool {
-  __weak EDOTestDummy *weakDummy = nil;
-
-  @autoreleasepool {
-    EDOTestDummy *dummy = [[EDOTestDummy alloc] init];
-    weakDummy = dummy;
-    EDOPointerType remoteAddress = 0;
-    @autoreleasepool {
-      EDOObject *distantDummy = [self.serviceOnMain distantObjectForLocalObject:dummy hostPort:nil];
-      remoteAddress = distantDummy.remoteAddress;
-    }
-
-    EDOMethodSignatureRequest *request =
-        [EDOMethodSignatureRequest requestWithObject:remoteAddress
-                                                port:self.serviceOnMain.port
-                                            selector:@selector(returnInt)];
-    __block EDOMethodSignatureResponse *response = nil;
-    [self.serviceOnMain.executor loopWithBlock:^{
-      XCTAssertTrue([self.serviceOnMain.executor
-          handleBlock:^{
-            response = (EDOMethodSignatureResponse *)[EDOMethodSignatureRequest requestHandler](
-                request, self.serviceOnMain);
-          }
-                error:nil]);
-    }];
-    XCTAssertNotNil(response.signature);
-    XCTAssertNil(response.exception);
-
-    // Clear the local strong reference and release the host service's tracked entry while the
-    // outer autorelease pool around -loopWithBlock: is still active.
-    dummy = nil;
-    XCTAssertTrue([self.serviceOnMain releaseObjectWithAddress:remoteAddress]);
-    XCTAssertNil(weakDummy);
   }
 }
 
