@@ -16,13 +16,16 @@
 
 #import <XCTest/XCTest.h>
 
+#include <objc/runtime.h>
+
+#import "Channel/Sources/EDOChannelPool.h"
 #import "Channel/Sources/EDOHostPort.h"
 #import "Service/Sources/EDOClientService.h"
 #import "Service/Sources/EDODeallocationTracker.h"
 #import "Service/Sources/EDOHostService+Private.h"
 #import "Service/Sources/EDOHostService.h"
 #import "Service/Sources/EDOObject+Private.h"
-#import "Service/Sources/EDOObjectReleaseMessage.h"
+#import "Service/Sources/EDOObject.h"
 #import "Service/Sources/EDOServiceException.h"
 #import "Service/Sources/EDOServicePort.h"
 #import "Service/Sources/EDOWeakObject.h"
@@ -40,6 +43,38 @@
 // IWYU pragma: no_include "OCMRecorder.h"
 // IWYU pragma: no_include "OCMStubRecorder.h"
 // IWYU pragma: no_include "OCMockObject.h"
+
+static const char kWeakProxyDeallocSentinelKey = '\0';
+
+@interface EDOHostService (EDOWeakReferenceTest)
+@property(nonatomic, readonly) NSMutableDictionary<NSNumber *, EDOObject *> *localWeakObjects;
+@property(nonatomic, readonly) dispatch_queue_t localWeakObjectsSyncQueue;
+@end
+
+/** Helper that invokes a callback when its associated owner is deallocated. */
+@interface EDOWeakReferenceTestDeallocSentinel : NSObject
+- (instancetype)initWithBlock:(dispatch_block_t)block;
+@end
+
+@implementation EDOWeakReferenceTestDeallocSentinel {
+  dispatch_block_t _block;
+}
+
+- (instancetype)initWithBlock:(dispatch_block_t)block {
+  self = [super init];
+  if (self) {
+    _block = [block copy];
+  }
+  return self;
+}
+
+- (void)dealloc {
+  if (_block) {
+    _block();
+  }
+}
+
+@end
 
 @interface EDOWeakReferenceTest : XCTestCase
 @end
@@ -163,7 +198,7 @@
 }
 
 /**
- * Tests weak object sends release messsage when underlying object is out of scope.
+ * Tests weak object sends release message when underlying object is out of scope.
  * EDODeallocationTracker tracks the object and sends object release request when object is out of
  * scope.
  */
@@ -173,19 +208,59 @@
   dispatch_queue_t queue = dispatch_queue_create(queueName.UTF8String, DISPATCH_QUEUE_SERIAL);
 
   EDOHostService *hostService = [self serviceForQueue:queue];
+  XCTestExpectation *releaseExpectation =
+      [self expectationWithDescription:@"Weak object release request processed by host service."];
+  releaseExpectation.assertForOverFulfill = YES;
+  __weak EDOObject *trackedWeakProxy = nil;
 
-  id releaseMock = OCMClassMock([EDOObjectReleaseRequest class]);
   @autoreleasepool {
     EDOTestDummy *testDummy = [[EDOTestDummy alloc] init];
     weakObject = [[EDOWeakObject alloc] initWithWeakObject:testDummy];
+    @autoreleasepool {
+      EDOObject *weakProxy = [EDOObject edo_remoteProxyFromUnderlyingObject:weakObject
+                                                                   withPort:hostService.port];
+      trackedWeakProxy = weakProxy;
+      EDOWeakReferenceTestDeallocSentinel *sentinel =
+          [[EDOWeakReferenceTestDeallocSentinel alloc] initWithBlock:^{
+            [releaseExpectation fulfill];
+          }];
+      objc_setAssociatedObject(weakProxy, &kWeakProxyDeallocSentinelKey, sentinel,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      [hostService addWeakObject:weakProxy];
+    }
     [EDODeallocationTracker enableTrackingForObject:weakObject hostPort:hostService.port.hostPort];
-    // Verify that release message is not sent if the object is in scope.
-    OCMVerify(never(), [releaseMock requestWithWeakRemoteAddress:(EDOPointerType)weakObject]);
-  }
-  // Verify that when object is out of scope, the release message is sent.
-  OCMVerify(times(1), [releaseMock requestWithWeakRemoteAddress:(EDOPointerType)weakObject]);
 
-  [releaseMock stopMocking];
+    // Verify that the weak proxy remains tracked while the underlying object is in scope.
+    dispatch_sync(queue, ^{
+                  });
+    __block BOOL isTrackedWhileInScope = NO;
+    dispatch_sync(hostService.localWeakObjectsSyncQueue, ^{
+      @autoreleasepool {
+        isTrackedWhileInScope = hostService.localWeakObjects[@((EDOPointerType)weakObject)] != nil;
+      }
+    });
+    XCTAssertTrue(isTrackedWhileInScope);
+    @autoreleasepool {
+      XCTAssertNotNil(trackedWeakProxy);
+    }
+  }
+
+  // Verify that when the underlying object goes out of scope, the weak release request removes
+  // and deallocates the weak proxy on the host service.
+  [self waitForExpectations:@[ releaseExpectation ] timeout:5.0];
+  dispatch_sync(queue, ^{
+                });
+  __block BOOL isTrackedAfterRelease = YES;
+  dispatch_sync(hostService.localWeakObjectsSyncQueue, ^{
+    @autoreleasepool {
+      isTrackedAfterRelease = hostService.localWeakObjects[@((EDOPointerType)weakObject)] != nil;
+    }
+  });
+  XCTAssertFalse(isTrackedAfterRelease);
+  XCTAssertNil(trackedWeakProxy);
+  XCTAssertNil(weakObject.weakObject);
+
+  [EDOChannelPool.sharedChannelPool removeChannelsWithPort:hostService.port.hostPort];
   [hostService invalidate];
 }
 
