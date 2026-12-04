@@ -1120,6 +1120,357 @@ typedef struct EDOTestLargeStruct {
   [idleService invalidate];
 }
 
+/**
+ * Verifies cross-service same-process unwrap rejects forged addresses, mismatched service ports,
+ * and unknown ports without issuing any synchronous network request.
+ *
+ */
+- (void)testCrossServiceUnwrapRejectsSpoofedAndUnknownPortProxiesWithoutNetwork {
+  EDOHostService *peerService = [self edo_hostServiceWithName:@"com.google.edo.service.spoofPeer"];
+  EDOServicePort *peerPort = peerService.port;
+  EDOTestDummy *trackedTarget = [[EDOTestDummy alloc] initWithValue:31];
+  EDOObject *vendedProxy = [peerService distantObjectForLocalObject:trackedTarget
+                                                           hostPort:peerPort.hostPort];
+
+  id clientServiceMock = OCMClassMock([EDOClientService class]);
+  OCMReject([clientServiceMock sendSynchronousRequest:OCMOCK_ANY onPort:OCMOCK_ANY]);
+  OCMReject([clientServiceMock sendSynchronousRequest:OCMOCK_ANY
+                                               onPort:OCMOCK_ANY
+                                         withExecutor:OCMOCK_ANY]);
+  @try {
+    // 1. Spoofed same-process proxy targeting a real service with an untracked address.
+    NSData *untrackedArchive = [self edo_archiveProxy:vendedProxy
+                                        remoteAddress:(EDOPointerType)0x4141414141414140LL
+                                      withProcessUUID:nil];
+    [self edo_verifySameQueueUnwrapForArchive:untrackedArchive
+                                      isBlock:NO
+                               expectedTarget:nil
+                               expectLocalEdo:YES];
+
+    // 2. Spoofed same-process proxy using a real tracked address with a mismatched service key.
+    EDOServicePort *mismatchedPort = [EDOServicePort servicePortWithPort:peerPort.port
+                                                             serviceName:@"com.google.edo.spoof"];
+    EDOServicePort *spoofedServicePort = [EDOServicePort servicePortWithPort:mismatchedPort
+                                                                    hostPort:peerPort.hostPort];
+    EDOObject *spoofedPortProxy =
+        [EDOObject edo_remoteProxyFromUnderlyingObject:trackedTarget withPort:spoofedServicePort];
+    NSData *spoofedPortArchive = [self edo_archiveProxy:spoofedPortProxy withProcessUUID:nil];
+    [self edo_verifySameQueueUnwrapForArchive:spoofedPortArchive
+                                      isBlock:NO
+                               expectedTarget:nil
+                               expectLocalEdo:YES];
+
+    // 3. Spoofed same-process proxy pointing at an unknown port with no listening service.
+    EDOServicePort *unknownPort = [EDOServicePort servicePortWithPort:65432
+                                                          serviceName:@"com.google.edo.unknown"];
+    EDOObject *unknownPortProxy = [EDOObject edo_remoteProxyFromUnderlyingObject:trackedTarget
+                                                                        withPort:unknownPort];
+    NSData *unknownPortArchive = [self edo_archiveProxy:unknownPortProxy withProcessUUID:nil];
+    [self edo_verifySameQueueUnwrapForArchive:unknownPortArchive
+                                      isBlock:NO
+                               expectedTarget:nil
+                               expectLocalEdo:YES];
+
+    OCMVerifyAll(clientServiceMock);
+  } @finally {
+    OCMStopMocking(clientServiceMock);
+  }
+}
+
+/**
+ * Verifies cross-service same-process unwrap resolves tracked objects and blocks vended by another
+ * active service, while falling back to the proxy when released or force-removed.
+ *
+ */
+- (void)testCrossServiceUnwrapResolvesTrackedObjectAndSkipsReleasedOrRemovedObject {
+  EDOHostService *serviceA = [self edo_hostServiceWithName:@"com.google.edo.service.crossA"];
+  EDOHostService *serviceB = [self edo_hostServiceWithName:@"com.google.edo.service.crossB"];
+
+  // Legit cross-service resolve for both object and block proxies unwrapped on serviceA's queue.
+  for (NSNumber *isBlockValue in @[ @NO, @YES ]) {
+    BOOL isBlock = isBlockValue.boolValue;
+    id target = [self edo_testTargetForBlock:isBlock];
+    EDOObject *vended = [serviceB distantObjectForLocalObject:target
+                                                     hostPort:serviceB.port.hostPort];
+    NSData *archive = [self edo_archiveProxy:vended withProcessUUID:nil];
+    dispatch_sync(serviceA.executionQueue, ^{
+      [self edo_verifySameQueueUnwrapForArchive:archive
+                                        isBlock:isBlock
+                                 expectedTarget:target
+                                 expectLocalEdo:YES];
+    });
+  }
+
+  // Released object falls through to the proxy.
+  __weak EDOTestDummy *weakTransient = nil;
+  NSData *releasedArchive = nil;
+  @autoreleasepool {
+    EDOTestDummy *transient = [[EDOTestDummy alloc] initWithValue:19];
+    weakTransient = transient;
+    EDOObject *vended = [serviceB distantObjectForLocalObject:transient
+                                                     hostPort:serviceB.port.hostPort];
+    releasedArchive = [self edo_archiveProxy:vended withProcessUUID:nil];
+    XCTAssertTrue([serviceB releaseObjectWithAddress:vended.remoteAddress]);
+  }
+  XCTAssertNil(weakTransient);
+  dispatch_sync(serviceA.executionQueue, ^{
+    [self edo_verifySameQueueUnwrapForArchive:releasedArchive
+                                      isBlock:NO
+                               expectedTarget:nil
+                               expectLocalEdo:NO];
+  });
+
+  // Force-removed object still alive in memory also falls through to the proxy.
+  EDOTestDummy *aliveTarget = [[EDOTestDummy alloc] initWithValue:27];
+  EDOObject *removedVended = [serviceB distantObjectForLocalObject:aliveTarget
+                                                          hostPort:serviceB.port.hostPort];
+  NSData *removedArchive = [self edo_archiveProxy:removedVended withProcessUUID:nil];
+  XCTAssertTrue([serviceB removeObjectWithAddress:removedVended.remoteAddress]);
+  dispatch_sync(serviceA.executionQueue, ^{
+    [self edo_verifySameQueueUnwrapForArchive:removedArchive
+                                      isBlock:NO
+                               expectedTarget:nil
+                               expectLocalEdo:NO];
+  });
+  XCTAssertEqual(aliveTarget.value, 27);
+}
+
+/**
+ * Verifies @c +[EDOHostService serviceForPort:] tracks active, invalidated, deallocated, and
+ * lazily-initialized services without data races on @c _port under TSan.
+ *
+ */
+- (void)testServiceForPortTracksLifecycleAndLazyPortConcurrency {
+  XCTAssertNil([EDOHostService serviceForPort:nil]);
+
+  // 1. Active service unregisters on explicit -invalidate while still strongly retained.
+  EDOTestDummy *activeRoot = [[EDOTestDummy alloc] init];
+  EDOHostService *activeService = [EDOHostService serviceWithPort:0
+                                                       rootObject:activeRoot
+                                                            queue:nil];
+  EDOServicePort *activePort = activeService.port;
+  XCTAssertEqual([EDOHostService serviceForPort:activePort], activeService);
+  [activeService invalidate];
+  XCTAssertNil([EDOHostService serviceForPort:activePort]);
+  XCTAssertNil([activeService
+      localObjectForRemoteAddress:(EDOPointerType)(__bridge void *)activeRoot
+                             port:activePort]);
+
+  // 2. Deallocated service drops out of the weak registry without requiring -invalidate.
+  __weak EDOHostService *weakEphemeral = nil;
+  EDOServicePort *ephemeralPort = nil;
+  @autoreleasepool {
+    EDOTestDummy *ephemeralRoot = [[EDOTestDummy alloc] init];
+    EDOHostService *ephemeral = [EDOHostService serviceWithPort:0
+                                                     rootObject:ephemeralRoot
+                                                          queue:nil];
+    weakEphemeral = ephemeral;
+    ephemeralPort = ephemeral.port;
+    XCTAssertEqual([EDOHostService serviceForPort:ephemeralPort], ephemeral);
+  }
+  XCTAssertNil(weakEphemeral);
+  XCTAssertNil([EDOHostService serviceForPort:ephemeralPort]);
+
+  // 3. Lazy service invalidated before -port access never registers or binds a socket later.
+  EDOHostService *preInvalidatedLazy = [EDOHostService serviceWithPort:0 rootObject:nil queue:nil];
+  [preInvalidatedLazy invalidate];
+  EDOServicePort *preInvalidatedPort = preInvalidatedLazy.port;
+  XCTAssertNotNil(preInvalidatedPort);
+  XCTAssertEqual(preInvalidatedPort.port, 0);
+  XCTAssertFalse(preInvalidatedLazy.valid);
+  XCTAssertNil([EDOHostService serviceForPort:preInvalidatedPort]);
+
+  // 4. Lazy service stays unregistered until first -port access, then survives concurrent TSan
+  // lookups and concurrent -invalidate.
+  EDOTestDummy *otherRoot = [[EDOTestDummy alloc] init];
+  EDOHostService *otherService = [EDOHostService serviceWithPort:0 rootObject:otherRoot queue:nil];
+  EDOServicePort *otherPort = otherService.port;
+  EDOHostService *lazyService = [EDOHostService serviceWithPort:0 rootObject:nil queue:nil];
+  XCTAssertFalse(lazyService.valid);
+  XCTAssertEqual([EDOHostService serviceForPort:otherPort], otherService);
+  XCTAssertFalse(lazyService.valid);
+
+  dispatch_queue_t workerQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  dispatch_group_t lookupGroup = dispatch_group_create();
+  for (NSInteger i = 0; i < 8; i++) {
+    dispatch_group_async(lookupGroup, workerQueue, ^{
+      @autoreleasepool {
+        if (i % 2 == 0) {
+          EDOServicePort *lazyPort = lazyService.port;
+          XCTAssertEqual([EDOHostService serviceForPort:lazyPort], lazyService);
+        } else {
+          XCTAssertNil([lazyService localObjectForRemoteAddress:0 port:otherPort]);
+          XCTAssertEqual([EDOHostService serviceForPort:otherPort], otherService);
+          (void)lazyService.valid;
+        }
+      }
+    });
+  }
+  XCTAssertEqual(
+      dispatch_group_wait(lookupGroup, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+  EDOServicePort *lazyPort = lazyService.port;
+  XCTAssertTrue(lazyService.valid);
+  XCTAssertEqual([EDOHostService serviceForPort:lazyPort], lazyService);
+
+  dispatch_group_t invalidateGroup = dispatch_group_create();
+  for (NSInteger i = 0; i < 8; i++) {
+    dispatch_group_async(invalidateGroup, workerQueue, ^{
+      @autoreleasepool {
+        if (i == 0) {
+          [lazyService invalidate];
+        } else {
+          EDOHostService *found = [EDOHostService serviceForPort:lazyPort];
+          XCTAssertTrue(found == nil || found == lazyService);
+          (void)lazyService.valid;
+        }
+      }
+    });
+  }
+  XCTAssertEqual(
+      dispatch_group_wait(invalidateGroup, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+  XCTAssertNil([EDOHostService serviceForPort:lazyPort]);
+  [otherService invalidate];
+}
+
+/**
+ * Verifies @c -invalidate clears @c originatingQueues and prevents subsequent queue attachment
+ * across concurrent @c setOriginatingQueues: / @c originatingQueues / @c -invalidate calls under
+ * TSan.
+ *
+ */
+- (void)testOriginatingQueuesClearOnInvalidateAndConcurrentAccess {
+  dispatch_queue_t originatingQueue =
+      dispatch_queue_create("com.google.edo.service.originatingSync", DISPATCH_QUEUE_SERIAL);
+  dispatch_queue_t secondQueue =
+      dispatch_queue_create("com.google.edo.service.originatingSecond", DISPATCH_QUEUE_SERIAL);
+  EDOHostService *service = [EDOHostService serviceWithPort:0 rootObject:nil queue:nil];
+  service.originatingQueues = @[ originatingQueue ];
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:originatingQueue], service);
+  XCTAssertEqualObjects(service.originatingQueues, @[ originatingQueue ]);
+
+  // Reassigning originatingQueues clears the prior queue's key.
+  service.originatingQueues = @[ secondQueue ];
+  XCTAssertNil([EDOHostService serviceForOriginatingQueue:originatingQueue]);
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:secondQueue], service);
+  XCTAssertEqualObjects(service.originatingQueues, @[ secondQueue ]);
+
+  // Lazy services without a listen socket must also clear originatingQueues on -invalidate.
+  [service invalidate];
+  XCTAssertNil([EDOHostService serviceForOriginatingQueue:secondQueue]);
+  XCTAssertEqual(service.originatingQueues.count, 0U);
+
+  // Setting originatingQueues after -invalidate must not re-attach queue keys.
+  service.originatingQueues = @[ originatingQueue ];
+  XCTAssertNil([EDOHostService serviceForOriginatingQueue:originatingQueue]);
+  XCTAssertEqual(service.originatingQueues.count, 0U);
+
+  // Concurrent originatingQueues reads/writes vs -invalidate under TSan.
+  dispatch_queue_t concurrentOrigQueue =
+      dispatch_queue_create("com.google.edo.service.originatingRace", DISPATCH_QUEUE_SERIAL);
+  EDOTestDummy *root = [[EDOTestDummy alloc] init];
+  EDOHostService *racedService = [EDOHostService serviceWithPort:0 rootObject:root queue:nil];
+  dispatch_queue_t workerQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  dispatch_group_t raceGroup = dispatch_group_create();
+  for (NSInteger i = 0; i < 8; i++) {
+    dispatch_group_async(raceGroup, workerQueue, ^{
+      @autoreleasepool {
+        if (i == 0) {
+          [racedService invalidate];
+        } else if (i % 2 == 0) {
+          racedService.originatingQueues = @[ concurrentOrigQueue ];
+        } else {
+          (void)racedService.originatingQueues;
+        }
+      }
+    });
+  }
+  XCTAssertEqual(
+      dispatch_group_wait(raceGroup, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), 0);
+  XCTAssertNil([EDOHostService serviceForOriginatingQueue:concurrentOrigQueue]);
+  XCTAssertEqual(racedService.originatingQueues.count, 0U);
+}
+
+/**
+ * Verifies invalidating or deallocating a socketless service preserves queue keys owned by a newer
+ * service on the same executing/originating queues, while deallocating an active owner clears its
+ * own originating-queue key.
+ *
+ */
+- (void)testSharedQueueTeardownPreservesNewerServiceKeysOnInvalidateAndDealloc {
+  dispatch_queue_t sharedExecQueue =
+      dispatch_queue_create("com.google.edo.service.sharedExec", DISPATCH_QUEUE_SERIAL);
+  dispatch_queue_t sharedOrigQueue =
+      dispatch_queue_create("com.google.edo.service.sharedOrig", DISPATCH_QUEUE_SERIAL);
+
+  // 1. Explicit -invalidate on an earlier socketless service must not wipe a newer owner's keys.
+  EDOHostService *oldService = [EDOHostService serviceWithPort:0
+                                                    rootObject:nil
+                                                         queue:sharedExecQueue];
+  oldService.originatingQueues = @[ sharedOrigQueue ];
+  EDOTestDummy *newRoot = [[EDOTestDummy alloc] init];
+  EDOHostService *newService = [EDOHostService serviceWithPort:0
+                                                    rootObject:newRoot
+                                                         queue:sharedExecQueue];
+  newService.originatingQueues = @[ sharedOrigQueue ];
+
+  [oldService invalidate];
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:sharedOrigQueue], newService);
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:sharedExecQueue], newService);
+  dispatch_sync(sharedExecQueue, ^{
+    XCTAssertEqual([EDOHostService serviceForCurrentExecutingQueue], newService);
+    XCTAssertEqual([EDOHostService serviceForCurrentOriginatingQueue], newService);
+  });
+
+  // 2. Deallocating an un-invalidated socketless service must also preserve a newer owner's keys.
+  __weak EDOHostService *weakDeallocService = nil;
+  EDOTestDummy *survivingRoot = [[EDOTestDummy alloc] init];
+  EDOHostService *survivingService = nil;
+  XCTestExpectation *deallocExpectation =
+      [self expectationWithDescription:@"prior socketless service deallocated"];
+  @autoreleasepool {
+    EDOHostService *deallocService = [EDOHostService serviceWithPort:0
+                                                          rootObject:nil
+                                                               queue:sharedExecQueue];
+    deallocService.originatingQueues = @[ sharedOrigQueue ];
+    EDODeallocSentinel *sentinel = [[EDODeallocSentinel alloc] initWithBlock:^{
+      [deallocExpectation fulfill];
+    }];
+    objc_setAssociatedObject(deallocService, &kDeallocSentinelKey, sentinel,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    weakDeallocService = deallocService;
+
+    // Creating survivingService overwrites gServiceKey on sharedExecQueue, scheduling
+    // ReleaseContext asynchronously to drop the queue's strong reference to deallocService.
+    survivingService = [EDOHostService serviceWithPort:0
+                                            rootObject:survivingRoot
+                                                 queue:sharedExecQueue];
+    survivingService.originatingQueues = @[ sharedOrigQueue ];
+  }
+  [self waitForExpectations:@[ deallocExpectation ] timeout:2.0];
+  XCTAssertNil(weakDeallocService);
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:sharedOrigQueue], survivingService);
+  XCTAssertEqual([EDOHostService serviceForOriginatingQueue:sharedExecQueue], survivingService);
+  dispatch_sync(sharedExecQueue, ^{
+    XCTAssertEqual([EDOHostService serviceForCurrentExecutingQueue], survivingService);
+    XCTAssertEqual([EDOHostService serviceForCurrentOriginatingQueue], survivingService);
+  });
+  [survivingService invalidate];
+  [newService invalidate];
+
+  // 3. Deallocating a socketless service that still owns an originating queue clears its key.
+  dispatch_queue_t ownedOrigQueue =
+      dispatch_queue_create("com.google.edo.service.ownedOrigDealloc", DISPATCH_QUEUE_SERIAL);
+  __weak EDOHostService *weakOwnedService = nil;
+  @autoreleasepool {
+    EDOHostService *ownedService = [EDOHostService serviceWithPort:0 rootObject:nil queue:nil];
+    ownedService.originatingQueues = @[ ownedOrigQueue ];
+    weakOwnedService = ownedService;
+    XCTAssertEqual([EDOHostService serviceForOriginatingQueue:ownedOrigQueue], ownedService);
+  }
+  XCTAssertNil(weakOwnedService);
+  XCTAssertNil([EDOHostService serviceForOriginatingQueue:ownedOrigQueue]);
+}
+
 - (void)testMethodSignatureForward {
   id dummyLocal = [[EDOTestDummy alloc] init];
   NS_VALID_UNTIL_END_OF_SCOPE dispatch_queue_t queue =
@@ -2279,7 +2630,7 @@ typedef struct EDOTestLargeStruct {
   return proxy;
 }
 
-- (NSData *)edo_archiveProxy:(EDOObject *)proxy withProcessUUID:(NSString *)processUUID {
+- (NSData *)edo_archiveProxy:(EDOObject *)proxy withProcessUUID:(nullable NSString *)processUUID {
   return [self edo_archiveProxy:proxy
                   remoteAddress:proxy.remoteAddress
                 withProcessUUID:processUUID];
@@ -2309,9 +2660,22 @@ typedef struct EDOTestLargeStruct {
 - (void)edo_verifySameQueueUnwrapForArchive:(NSData *)archive
                                     isBlock:(BOOL)isBlock
                              expectedTarget:(nullable id)expectedTarget {
+  [self edo_verifySameQueueUnwrapForArchive:archive
+                                    isBlock:isBlock
+                             expectedTarget:expectedTarget
+                             expectLocalEdo:NO];
+}
+
+- (void)edo_verifySameQueueUnwrapForArchive:(NSData *)archive
+                                    isBlock:(BOOL)isBlock
+                             expectedTarget:(nullable id)expectedTarget
+                             expectLocalEdo:(BOOL)expectLocalEdo {
   id decoded = [NSKeyedUnarchiver edo_unarchiveObjectWithData:archive];
   EDOObject *decodedObject = [self edo_distantObjectFromProxy:decoded isBlock:isBlock];
   @try {
+    if (expectLocalEdo) {
+      XCTAssertTrue(decodedObject.isLocalEdo);
+    }
     XCTAssertEqual([EDOClientService unwrappedObjectFromObject:decoded], expectedTarget ?: decoded);
   } @finally {
     decodedObject.local = YES;
@@ -2323,7 +2687,7 @@ typedef struct EDOTestLargeStruct {
 // in @finally so local vended objects stay local on dealloc even if archiving throws.
 - (NSData *)edo_archiveProxy:(EDOObject *)proxy
                remoteAddress:(EDOPointerType)remoteAddress
-             withProcessUUID:(NSString *)processUUID {
+             withProcessUUID:(nullable NSString *)processUUID {
   Ivar uuidIvar = class_getInstanceVariable([EDOObject class], "_processUUID");
   XCTAssertTrue(uuidIvar != NULL);
   id originalUUID = object_getIvar(proxy, uuidIvar);
@@ -2334,13 +2698,17 @@ typedef struct EDOTestLargeStruct {
       (EDOPointerType *)((char *)(__bridge void *)proxy + ivar_getOffset(addressIvar));
   EDOPointerType originalAddress = *addressPtr;
 
-  object_setIvar(proxy, uuidIvar, processUUID);
+  if (processUUID) {
+    object_setIvar(proxy, uuidIvar, processUUID);
+  }
   *addressPtr = remoteAddress;
   @try {
     return [NSKeyedArchiver edo_archivedDataWithObject:proxy];
   } @finally {
     *addressPtr = originalAddress;
-    object_setIvar(proxy, uuidIvar, originalUUID);
+    if (processUUID) {
+      object_setIvar(proxy, uuidIvar, originalUUID);
+    }
   }
 }
 

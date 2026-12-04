@@ -35,6 +35,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)serviceForCurrentExecutingQueue;
 
 /**
+ * Gets the active in-process @c EDOHostService matching @c port, if any.
+ *
+ * @param port The service port to match against active services.
+ * @return The matching @c EDOHostService, or @c nil if no active service matches @c port.
+ */
++ (nullable instancetype)serviceForPort:(nullable EDOServicePort *)port;
+
+/**
  * @return The temporary @c EDOHostService for the current thread.
  *
  * @note This is the fallback approach of fetching a host service when it's
@@ -60,8 +68,9 @@ NS_ASSUME_NONNULL_BEGIN
  *
  * @param remoteAddress The address of the remote object.
  * @param port          The port of the remote object.
- * @return The tracked local object if @c port matches this service and @c remoteAddress is tracked;
- *         @c nil otherwise.
+ * @return The tracked local object if this service has not been invalidated, @c port matches this
+ *         service, and @c remoteAddress is tracked; @c nil otherwise (including after
+ *         @c -invalidate, even for same-queue unwraps).
  */
 - (nullable id)localObjectForRemoteAddress:(EDOPointerType)remoteAddress
                                       port:(nullable EDOServicePort *)port;

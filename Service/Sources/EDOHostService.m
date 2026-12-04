@@ -80,6 +80,16 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 
 @end
 
+/** Clears a queue-specific weak-ref entry only when it is dead or still owned by @c owner. */
+static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key,
+                                         __unsafe_unretained id owner) {
+  EDOWeakReference *weakRef = (__bridge EDOWeakReference *)dispatch_queue_get_specific(queue, key);
+  id currentOwner = weakRef.object;
+  if (!currentOwner || currentOwner == owner) {
+    dispatch_queue_set_specific(queue, key, NULL, NULL);
+  }
+}
+
 #pragma mark - EDOHostService
 
 @interface EDOHostService ()
@@ -91,8 +101,6 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 @property(nonatomic, readonly) NSMutableSet<EDOChannelReceiveHandler> *handlerSet;
 /** The queue to update handlerSet atomically. */
 @property(nonatomic, readonly) dispatch_queue_t handlerSyncQueue;
-/** The listen socket. */
-@property(nonatomic, readonly) EDOSocket *listenSocket;
 /**
  * The tracked objects in the service. The key is the address of a tracked object and the value is
  * the object.
@@ -127,11 +135,61 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 @end
 
 @implementation EDOHostService {
-  /** The container for the weakly referenced originating queues*/
+  // Guards _port, _listenSocket, _originatingWeakQueues, and _invalidated under
+  // @synchronized(self) before acquiring edo_servicesSyncQueue (lock order: @synchronized(self) ->
+  // edo_servicesSyncQueue; never acquire @synchronized(self) inside edo_servicesSyncQueue).
+  /** The listen socket, lazily created on @c -port when not initialized with a port or root. */
+  EDOSocket *_listenSocket;
+  /** The container for the weakly referenced originating queues. */
   NSArray<EDOWeakReference *> *_originatingWeakQueues;
+  /** Tracks whether @c -invalidate / teardown has run so lazy @c -port does not re-register. */
+  BOOL _invalidated;
 }
 
 @synthesize port = _port;
+
++ (NSHashTable<EDOHostService *> *)edo_activeServices {
+  static NSHashTable<EDOHostService *> *activeServices;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    activeServices = [NSHashTable weakObjectsHashTable];
+  });
+  return activeServices;
+}
+
++ (dispatch_queue_t)edo_servicesSyncQueue {
+  static dispatch_queue_t servicesSyncQueue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    servicesSyncQueue =
+        dispatch_queue_create("com.google.edo.service.activeServices", DISPATCH_QUEUE_SERIAL);
+  });
+  return servicesSyncQueue;
+}
+
++ (nullable instancetype)serviceForPort:(nullable EDOServicePort *)port {
+  if (!port) {
+    return nil;
+  }
+  __block NSArray<EDOHostService *> *candidates = nil;
+  // Snapshot active services under edo_servicesSyncQueue, then inspect edo_currentPort and drop
+  // strong candidate references outside it to keep @synchronized(self) -> edo_servicesSyncQueue
+  // lock order and avoid re-entrant -dealloc inside the queue.
+  dispatch_sync([EDOHostService edo_servicesSyncQueue], ^{
+    @autoreleasepool {
+      candidates = [[EDOHostService edo_activeServices] allObjects];
+    }
+  });
+  EDOHostService *matchedService = nil;
+  for (EDOHostService *candidate in candidates) {
+    if ([[candidate edo_currentPort] match:port]) {
+      matchedService = candidate;
+      break;
+    }
+  }
+  candidates = nil;
+  return matchedService;
+}
 
 + (instancetype)serviceForCurrentOriginatingQueue {
   EDOWeakReference *weakRef =
@@ -258,6 +316,12 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 
     _rootLocalObject = object;
 
+    if (_port) {
+      dispatch_sync([EDOHostService edo_servicesSyncQueue], ^{
+        [[EDOHostService edo_activeServices] addObject:self];
+      });
+    }
+
     // TODO(haowoo): The service should hold the executingQueue, but the executionQueue now still
     //               holds the strong reference of the service, and we keep this behaviour for now
     //               as the client is relying on this behavior.
@@ -276,42 +340,86 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 }
 
 - (void)dealloc {
-  [self invalidate];
+  [self edo_invalidateFromDealloc:YES];
 }
 
 - (void)invalidate {
+  [self edo_invalidateFromDealloc:NO];
+}
+
+- (void)edo_invalidateFromDealloc:(BOOL)fromDealloc {
   self.keepDeviceConnection = NO;
-  if (!self.listenSocket.valid) {
+  EDOSocket *listenSocket = nil;
+  EDOServicePort *port = nil;
+  BOOL shouldTeardown = NO;
+  @synchronized(self) {
+    if (!_invalidated) {
+      _invalidated = YES;
+      shouldTeardown = YES;
+      listenSocket = _listenSocket;
+      port = _port;
+      if (!fromDealloc) {
+        // Weak entries in edo_activeServices zero automatically when deallocation begins, so only
+        // explicit -invalidate calls remove self from edo_activeServices.
+        dispatch_sync([EDOHostService edo_servicesSyncQueue], ^{
+          [[EDOHostService edo_activeServices] removeObject:self];
+        });
+      }
+    }
+  }
+  if (!shouldTeardown) {
     return;
   }
-  [EDOHostNamingService.sharedService removeServicePort:_port];
-  [self.listenSocket invalidate];
+  if (listenSocket.valid) {
+    [EDOHostNamingService.sharedService removeServicePort:port];
+    [listenSocket invalidate];
+    NSLog(@"The EDOHostService (%p) is invalidated on port %d", self, port.hostPort.port);
+  }
 
   [self edo_removeServiceFromOriginatingQueues];
 
-  // Remove the service from the executing queue.
+  // Remove the service from the executing queue if this service still owns the key.
   dispatch_queue_t strongExecutionQueue = self.executionQueue;
   if (strongExecutionQueue) {
-    dispatch_queue_set_specific(strongExecutionQueue, &kEDOExecutingQueueKey, NULL, NULL);
+    EDOClearQueueSpecificIfOwned(strongExecutionQueue, &kEDOExecutingQueueKey, self);
   }
+}
 
-  NSLog(@"The EDOHostService (%p) is invalidated on port %d", self, _port.hostPort.port);
+- (nullable EDOServicePort *)edo_currentPort {
+  @synchronized(self) {
+    return _invalidated ? nil : _port;
+  }
 }
 
 - (EDOServicePort *)port {
   // If the listen socket is not created at launch, we create it only when it's being used for the
   // first time and the auto-assigned zero port is used. This is useful for the temporary services.
-  if (!_port) {
-    _listenSocket = [self edo_createListenSocket:0];
-    _port = [EDOServicePort servicePortWithPort:_listenSocket.socketPort.port serviceName:nil];
-    NSLog(@"The EDOHostService (%p) is created lazily and listening on %d", self,
-          _port.hostPort.port);
+  @synchronized(self) {
+    if (!_port) {
+      if (_invalidated) {
+        // Return an unbound port-0 sentinel so post-invalidate callers receive a non-nil port
+        // without opening a listen socket or registering an invalidated service.
+        _port = [EDOServicePort servicePortWithPort:0 serviceName:nil];
+      } else {
+        _listenSocket = [self edo_createListenSocket:0];
+        _port = [EDOServicePort servicePortWithPort:_listenSocket.socketPort.port serviceName:nil];
+        dispatch_sync([EDOHostService edo_servicesSyncQueue], ^{
+          [[EDOHostService edo_activeServices] addObject:self];
+        });
+        NSLog(@"The EDOHostService (%p) is created lazily and listening on %d", self,
+              _port.hostPort.port);
+      }
+    }
+    return _port;
   }
-  return _port;
 }
 
 - (BOOL)isValid {
-  return _listenSocket.valid;
+  EDOSocket *listenSocket = nil;
+  @synchronized(self) {
+    listenSocket = _listenSocket;
+  }
+  return listenSocket.valid;
 }
 
 - (dispatch_queue_t)executingQueue {
@@ -319,8 +427,6 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 }
 
 - (void)setOriginatingQueues:(NSArray<dispatch_queue_t> *)originatingQueues {
-  [self edo_removeServiceFromOriginatingQueues];
-
   originatingQueues = originatingQueues ?: [[NSArray alloc] init];
 
   // TODO(haowoo): Change to executingQueue entirely once we fix the ownership and remove weak.
@@ -329,20 +435,31 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
     originatingQueues = [originatingQueues arrayByAddingObject:executingQueue];
   }
 
-  NSMutableArray<EDOWeakReference *> *queues =
-      [NSMutableArray arrayWithCapacity:originatingQueues.count];
-  EDOWeakReference *selfRef = [[EDOWeakReference alloc] initWithObject:self];
-  for (dispatch_queue_t queue in originatingQueues) {
-    [queues addObject:[[EDOWeakReference alloc] initWithObject:queue]];
-    dispatch_queue_set_specific(queue, &kEDOOriginatingQueueKey, (void *)CFBridgingRetain(selfRef),
-                                ReleaseContext);
+  @synchronized(self) {
+    [self edo_clearOriginatingQueues:_originatingWeakQueues];
+    _originatingWeakQueues = nil;
+    if (_invalidated) {
+      return;
+    }
+    NSMutableArray<EDOWeakReference *> *queues =
+        [NSMutableArray arrayWithCapacity:originatingQueues.count];
+    EDOWeakReference *selfRef = [[EDOWeakReference alloc] initWithObject:self];
+    for (dispatch_queue_t queue in originatingQueues) {
+      [queues addObject:[[EDOWeakReference alloc] initWithObject:queue]];
+      dispatch_queue_set_specific(queue, &kEDOOriginatingQueueKey,
+                                  (void *)CFBridgingRetain(selfRef), ReleaseContext);
+    }
+    _originatingWeakQueues = [queues copy];
   }
-  _originatingWeakQueues = [queues copy];
 }
 
 - (NSArray<dispatch_queue_t> *)originatingQueues {
+  NSArray<EDOWeakReference *> *originatingWeakQueues = nil;
+  @synchronized(self) {
+    originatingWeakQueues = _originatingWeakQueues;
+  }
   NSMutableArray<dispatch_queue_t> *queues = [[NSMutableArray alloc] init];
-  for (EDOWeakReference *weakQueue in _originatingWeakQueues) {
+  for (EDOWeakReference *weakQueue in originatingWeakQueues) {
     dispatch_queue_t queue = weakQueue.object;
     if (!queue) {
       continue;
@@ -355,14 +472,20 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 #pragma mark - Private
 
 - (void)edo_removeServiceFromOriginatingQueues {
-  for (EDOWeakReference *weakQueue in _originatingWeakQueues) {
+  @synchronized(self) {
+    [self edo_clearOriginatingQueues:_originatingWeakQueues];
+    _originatingWeakQueues = nil;
+  }
+}
+
+- (void)edo_clearOriginatingQueues:(NSArray<EDOWeakReference *> *)originatingWeakQueues {
+  for (EDOWeakReference *weakQueue in originatingWeakQueues) {
     dispatch_queue_t queue = weakQueue.object;
     if (!queue) {
       continue;
     }
-    dispatch_queue_set_specific(queue, &kEDOOriginatingQueueKey, NULL, NULL);
+    EDOClearQueueSpecificIfOwned(queue, &kEDOOriginatingQueueKey, self);
   }
-  _originatingWeakQueues = nil;
 }
 
 - (EDOObject *)distantObjectForLocalObject:(id)object hostPort:(EDOHostPort *)hostPort {
@@ -407,8 +530,8 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 
 - (id)localObjectForRemoteAddress:(EDOPointerType)remoteAddress
                              port:(nullable EDOServicePort *)port {
-  // ivar is used directly here to avoid the service lazily creating listen port.
-  if (!port || ![_port match:port]) {
+  // Read _port via edo_currentPort to avoid lazily creating a listen socket on idle services.
+  if (!port || ![[self edo_currentPort] match:port]) {
     return nil;
   }
   return [self localObjectForRemoteAddress:remoteAddress];
@@ -744,11 +867,17 @@ static void ReleaseContext(void *context) { CFBridgingRelease(context); }
 }
 
 - (BOOL)edo_shouldReceiveData:(id<EDOChannel>)channel {
+  EDOSocket *listenSocket = nil;
+  EDOServicePort *port = nil;
+  @synchronized(self) {
+    listenSocket = _listenSocket;
+    port = _port;
+  }
   // If listenSocket is nil and port number is 0, it indicates a service on Mac for iOS device.
-  if (!_listenSocket && _port.port == 0) {
+  if (!listenSocket && port.port == 0) {
     return channel.isValid;
   }
-  return channel.isValid && _listenSocket.valid;
+  return channel.isValid && listenSocket.valid;
 }
 
 @end

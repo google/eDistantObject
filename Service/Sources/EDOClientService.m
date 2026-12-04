@@ -33,7 +33,6 @@
 #import "Service/Sources/EDOMessage.h"
 #import "Service/Sources/EDOObject+Private.h"
 #import "Service/Sources/EDOObject.h"
-#import "Service/Sources/EDOObjectAliveMessage.h"
 #import "Service/Sources/EDOObjectMessage.h"
 #import "Service/Sources/EDOObjectReleaseMessage.h"
 #import "Service/Sources/EDOServiceError.h"
@@ -110,7 +109,8 @@ EDOClientErrorHandler EDOSetClientErrorHandler(EDOClientErrorHandler errorHandle
       service = [EDOHostService temporaryServiceForCurrentThread];
     }
     // If there is a service for the current queue, we check if the object belongs to this queue.
-    // Otherwise, we send EDOObjectAlive message to another service running in the same process.
+    // Otherwise, if the object comes from this process, resolve it directly from the owning
+    // in-process host service.
     id localObject = [service localObjectForRemoteAddress:edoObject.remoteAddress
                                                      port:edoObject.servicePort];
     if (localObject) {
@@ -410,24 +410,16 @@ EDOClientErrorHandler EDOSetClientErrorHandler(EDOClientErrorHandler errorHandle
 #pragma mark - Private
 
 /**
- * Sends EDOObjectAliveRequest to the service that the given object belongs to in the current
- * process and check it is still alive.
+ * Resolves the underlying local object for @c object from its owning in-process
+ * @c EDOHostService.
  *
- * @param object The remote object to check if it is alive.
- * @return The underlying object if it is still alive, otherwise @c nil.
+ * @param object The remote object claiming to originate from the current process.
+ * @return The tracked underlying object if its owning service is active in this process and
+ *         still tracks @c object, otherwise @c nil.
  */
 + (id)resolveInstanceFromEDOObject:(EDOObject *)object {
-  @try {
-    EDOObjectAliveRequest *request = [EDOObjectAliveRequest requestWithObject:object];
-    EDOObjectAliveResponse *response = (EDOObjectAliveResponse *)[EDOClientService
-        sendSynchronousRequest:request
-                        onPort:object.servicePort.hostPort];
-
-    return response.alive ? (__bridge id)(void *)object.remoteAddress : nil;
-  } @catch (NSException *e) {
-    // In case of the service is dead or error, ignore the exception and reset to nil.
-    return nil;
-  }
+  EDOHostService *owner = [EDOHostService serviceForPort:object.servicePort];
+  return [owner localObjectForRemoteAddress:object.remoteAddress port:object.servicePort];
 }
 
 + (NSException *)exceptionWithReason:(NSString *)reason
