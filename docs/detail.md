@@ -155,3 +155,71 @@ In a lot of cases, using `passByValue` and `returnByValue` can help users gain
 performance (e.g. remote NSArray/NSDictionary iteration). The only requirement
 of using this feature is that <b>the returned/passed types need to conform to
 `NSCoding`</b>.
+
+## Restricting Remote Clients
+
+When a host exposes an `EDOHostService` to a less-trusted client, create the
+service with an `allowedSelectorNames:` allowlist:
+
+```objectivec
+NSSet<NSString *> *allowedSelectors =
+    [EDOSelectorNamesFromProtocol(@protocol(MyAllowedProtocol))
+        setByAddingObject:NSStringFromSelector(@selector(conformsToProtocol:))];
+
+// Local port service:
+EDOHostService *service =
+    [EDOHostService serviceWithPort:portNumber
+                         rootObject:rootObject
+                              queue:executionQueue
+               allowedSelectorNames:allowedSelectors];
+
+// Device-registered service:
+EDOHostService *deviceService =
+    [EDOHostService serviceWithName:serviceName
+                   registerToDevice:deviceSerial
+                         rootObject:rootObject
+                              queue:executionQueue
+                            timeout:timeoutSeconds
+                       errorHandler:nil
+               allowedSelectorNames:allowedSelectors];
+```
+
+`EDOSelectorNamesFromProtocol(Protocol *)` collects all required and optional
+instance and class selectors (including property accessors) from a protocol and
+its inherited protocols while excluding `NSObject`, so callers can opt in only
+the specific `NSObject` selectors they need (if any). Both restricted factories
+return `nil` if `allowedSelectorNames` is empty.
+
+A restricted service still vends its root object, but applies the following
+restrictions across the root object and every other object vended by the
+service:
+
+*   **Selector allowlist:** Clients may query method signatures for and invoke
+    only the selectors named in `allowedSelectorNames`. Disallowed selectors
+    raise `EDOServiceGenericException` before object lookup or invocation.
+    Remote blocks cannot be invoked.
+*   **Disabled object/class requests:** `EDOClassRequest` is answered as if the
+    class does not exist (`nil`), `EDOObjectAliveRequest` is rejected at decode
+    time with an `EDOErrorResponse` (`EDOServiceErrorDomain` /
+    `EDOServiceErrorRequestNotHandled`) and closes the channel (causing
+    `EDOClientService` to raise `NSDestinationInvalidException`), and
+    `EDOObjectReleaseRequest` is ignored as a no-op (vended objects remain
+    tracked until the service is deallocated).
+*   **Secure coding and value-only arguments:** Wire payloads are decoded with
+    `NSSecureCoding` and a restricted value-type allowlist (`EDONull`,
+    `EDOProtocolObject`, `NSArray`, `NSCalendar`, `NSData`, `NSDate`,
+    `NSDateComponents`, `NSDictionary`, `NSError`, `NSIndexPath`, `NSIndexSet`,
+    `NSNull`, `NSNumber`, `NSOrderedSet`, `NSSet`, `NSString`, `NSTimeZone`,
+    `NSURL`, `NSUUID`, and `NSValue`). Remote object and block proxies
+    (`EDOObject` and `EDOBlockObject`) and unlisted classes are rejected as
+    arguments even when passed by value. Clients passing allowlisted types that
+    are not passed by value by default (such as collections or `NSError`) must
+    wrap them with `passByValue`, and custom types must be converted to
+    allowlisted value types.
+*   **Channel teardown on `-invalidate`:** Calling `-invalidate` stops
+    accepting new connections and decoding further frames, closes idle channels
+    immediately, and closes active channels once any in-flight reply finishes.
+
+The allowlist restricts which selectors and parameter classes are decoded, not
+application logic. Allowed methods must still validate any value arguments
+received from remote clients.
