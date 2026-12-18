@@ -212,7 +212,7 @@ static void EDOAddInstanceMethodSignature(NSMethodSignature *methodSignature, SE
   char const *ctype = invocation.methodSignature.methodReturnType;
   if (EDO_IS_OBJECT_OR_CLASS(ctype)) {
     id __unsafe_unretained obj;
-    [response.returnValue getValue:&obj];
+    [response.returnValue getValue:&obj size:sizeof(obj)];
     obj = [EDOClientService unwrappedObjectFromObject:obj];
     obj = [EDOClientService cachedEDOFromObjectUpdateIfNeeded:obj];
     [invocation setReturnValue:&obj];
@@ -225,9 +225,12 @@ static void EDOAddInstanceMethodSignature(NSMethodSignature *methodSignature, SE
     }
   } else if (returnBufSize > 0) {
     char *const returnBuf = calloc(returnBufSize, sizeof(char));
-    [response.returnValue getValue:returnBuf];
-    [invocation setReturnValue:returnBuf];
-    free(returnBuf);
+    @try {
+      [response.returnValue getValue:returnBuf size:returnBufSize];
+      [invocation setReturnValue:returnBuf];
+    } @finally {
+      free(returnBuf);
+    }
   }
 
   NSArray<EDOBoxedValueType *> *outValues = response.outValues;
@@ -246,7 +249,7 @@ static void EDOAddInstanceMethodSignature(NSMethodSignature *methodSignature, SE
 
       // Fill the out value back to its original buffer if provided.
       if (obj) {
-        [outValues[curOutIdx] getValue:obj];
+        [outValues[curOutIdx] getValue:obj size:sizeof(*obj)];
         *obj = [EDOClientService unwrappedObjectFromObject:*obj];
         // When there is no running service or the object is a true remote object, we will check
         // the local distant objects cache.

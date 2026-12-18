@@ -20,6 +20,7 @@
 #import "Service/Sources/EDOHostService+Private.h"
 #import "Service/Sources/EDOHostService.h"
 #import "Service/Sources/EDOMessage.h"
+#import "Service/Sources/EDOObject.h"
 #import "Service/Sources/EDOServiceRequest.h"
 
 static NSString *const kEDOObjectCoderClassNameKey = @"className";
@@ -45,7 +46,8 @@ static NSString *const kEDOObjectCoderHostPortKey = @"hostPort";
 + (EDORequestHandler)requestHandler {
   return ^(EDOServiceRequest *request, EDOHostService *service) {
     EDOClassRequest *classRequest = (EDOClassRequest *)request;
-    Class clz = NSClassFromString(classRequest.className);
+    // A restricted service answers as if the class did not exist.
+    Class clz = service.allowsClassRequests ? NSClassFromString(classRequest.className) : Nil;
     EDOObject *object =
         clz ? [service distantObjectForLocalObject:clz hostPort:classRequest.hostPort] : nil;
     return [EDOClassResponse responseWithObject:object forRequest:request];

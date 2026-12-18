@@ -107,6 +107,18 @@ static NSString *const kEDOMethodSignatureCoderSelectorKey = @"selector";
     }
 
     EDOMethodSignatureRequest *methodRequest = (EDOMethodSignatureRequest *)request;
+    // Check the allowlist before resolving the target address so disallowed selectors cannot probe
+    // tracked addresses or acquire the local-objects queue.
+    if (service && ![service allowsSelectorName:methodRequest.selectorName]) {
+      // The rejected name is left out of the reason: it may not even be a string.
+      EDORemoteException *remoteException = [[EDORemoteException alloc]
+              initWithName:EDOServiceGenericException
+                    reason:@"The selector is not allowed by this restricted service."
+          callStackSymbols:@[]];
+      return [[EDOMethodSignatureResponse alloc] initWithSignature:nil
+                                                         exception:remoteException
+                                                        forRequest:request];
+    }
     // Resolve the wire address against tracked objects before NSSelectorFromString to avoid
     // interning untrusted selector names when the target address is not tracked.
     id object = [service localObjectForRemoteAddress:methodRequest.object];

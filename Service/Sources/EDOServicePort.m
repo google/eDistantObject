@@ -74,8 +74,15 @@ static NSString *const EDOServicePortCoderUUIDKey = @"uuid";
     _port = (UInt16)[aDecoder decodeIntForKey:EDOServicePortCoderPortKey];
     _hostPort = [aDecoder decodeObjectOfClass:[EDOHostPort class]
                                        forKey:EDOServiceHostPortCoderPortKey];
-    uuid_copy(_serviceKey, [aDecoder decodeBytesForKey:EDOServicePortCoderUUIDKey
-                                        returnedLength:NULL]);
+    NSUInteger uuidLength = 0;
+    const uint8_t *uuidBytes = [aDecoder decodeBytesForKey:EDOServicePortCoderUUIDKey
+                                            returnedLength:&uuidLength];
+    if (!uuidBytes || uuidLength != sizeof(_serviceKey)) {
+      [NSException
+           raise:NSInvalidUnarchiveOperationException
+          format:@"EDOServicePort has invalid UUID length: %lu.", (unsigned long)uuidLength];
+    }
+    uuid_copy(_serviceKey, uuidBytes);
   }
   return self;
 }

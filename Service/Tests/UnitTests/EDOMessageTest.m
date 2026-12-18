@@ -360,7 +360,8 @@ typedef struct EDOTestLargeStruct {
                                             int returnValue = 0;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(int)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
                                             XCTAssertEqual(returnValue, 100);
                                             XCTAssertNil(response.exception);
                                             XCTAssertNil(response.outValues);
@@ -375,7 +376,8 @@ typedef struct EDOTestLargeStruct {
                                             NSNumber __unsafe_unretained *returnValue;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(NSNumber *)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
                                             XCTAssertEqualObjects(returnValue,
                                                                   [NSNumber numberWithInteger:100]);
                                             XCTAssertNil(response.exception);
@@ -391,7 +393,8 @@ typedef struct EDOTestLargeStruct {
                                             id __unsafe_unretained returnValue;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(id)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
                                             XCTAssert(returnValue == nil);
                                             XCTAssertNil(response.exception);
                                             XCTAssertNil(response.outValues);
@@ -421,7 +424,8 @@ typedef struct EDOTestLargeStruct {
                                             EDOTestDummy __unsafe_unretained *returnValue;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(id)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
                                             XCTAssertEqual(
                                                 [returnValue class], [EDOObject class],
                                                 @"Non-value-type should be wrapped as a EDOObject");
@@ -442,7 +446,8 @@ typedef struct EDOTestLargeStruct {
                                             NSNumber __unsafe_unretained *returnValue;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(NSNumber *)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
 
                                             // 50(dummyInitValue) + 10(selWithIdReturn:) * 2 + (8 +
                                             // 9)(selWithReturnAndArg:value:)
@@ -475,7 +480,8 @@ typedef struct EDOTestLargeStruct {
                                               XCTAssertEqual(response.outValues.count, 1U);
 
                                               BOOL retValue = YES;
-                                              [response.returnValue getValue:&retValue];
+                                              [response.returnValue getValue:&retValue
+                                                                        size:sizeof(retValue)];
                                               XCTAssertFalse(retValue);
                                             }
 
@@ -491,7 +497,8 @@ typedef struct EDOTestLargeStruct {
                                                                            arguments:@[ nilValue ]];
                                               BOOL retValue = NO;
                                               XCTAssertNil(response.exception);
-                                              [response.returnValue getValue:&retValue];
+                                              [response.returnValue getValue:&retValue
+                                                                        size:sizeof(retValue)];
                                               XCTAssertTrue(retValue);
 
                                               XCTAssertEqual(response.outValues.count, 1U);
@@ -499,7 +506,8 @@ typedef struct EDOTestLargeStruct {
                                               // Only copy the pointer address out of the
                                               // EDOBoxedValueType w/o retain/release.
                                               NSError __unsafe_unretained *errorOut;
-                                              [response.outValues[0] getValue:&errorOut];
+                                              [response.outValues[0] getValue:&errorOut
+                                                                         size:sizeof(errorOut)];
 
                                               // NSError is not a value type.
                                               XCTAssertEqualObjects([errorOut class],
@@ -574,7 +582,8 @@ typedef struct EDOTestLargeStruct {
                                             id __unsafe_unretained returnValue;
                                             XCTAssert(strcmp(response.returnValue.objCType,
                                                              @encode(id)) == 0);
-                                            [response.returnValue getValue:&returnValue];
+                                            [response.returnValue getValue:&returnValue
+                                                                      size:sizeof(returnValue)];
                                             XCTAssertEqualObjects([returnValue class],
                                                                   [EDOObject class]);
                                             XCTAssertNil(response.exception);
@@ -935,7 +944,8 @@ typedef struct EDOTestLargeStruct {
                                                                    arguments:@[]];
                                             XCTAssertNil(invResponse.exception);
                                             int returnValue = 0;
-                                            [invResponse.returnValue getValue:&returnValue];
+                                            [invResponse.returnValue getValue:&returnValue
+                                                                         size:sizeof(returnValue)];
                                             XCTAssertEqual(returnValue, 77);
 
                                             EDOMethodSignatureRequest *sigRequest =

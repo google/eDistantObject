@@ -16,10 +16,20 @@
 
 #import "Service/Sources/EDOHostService.h"
 
+NS_ASSUME_NONNULL_BEGIN
+
 /** The internal use for the default request handlers. */
 @interface EDOHostService (Handlers)
 
 /** The default handlers for the service requests. */
 @property(class, readonly) NSDictionary *handlers;
 
+/** The set of request classes accepted by an unrestricted service. */
+@property(class, readonly) NSSet<Class> *requestClasses;
+
+/** The set of request classes accepted by a restricted service. */
+@property(class, readonly) NSSet<Class> *restrictedRequestClasses;
+
 @end
+
+NS_ASSUME_NONNULL_END

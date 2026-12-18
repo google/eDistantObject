@@ -72,6 +72,9 @@ static NSString *const kEDOObjectAliveCoderIsAliveKey = @"isAlive";
 
 + (EDORequestHandler)requestHandler {
   return ^(EDOServiceRequest *request, EDOHostService *service) {
+    if (service.restricted) {
+      return [[EDOObjectAliveResponse alloc] initWithResult:NO forRequest:request];
+    }
     EDOObjectAliveRequest *retainRequest = (EDOObjectAliveRequest *)request;
     BOOL isAlive = [service localObjectForRemoteAddress:retainRequest.remoteAddress
                                                    port:retainRequest.servicePort] != nil;

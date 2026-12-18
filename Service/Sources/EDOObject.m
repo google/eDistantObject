@@ -28,6 +28,7 @@
 #import "Service/Sources/EDOServiceException.h"
 #import "Service/Sources/EDOServicePort.h"
 #import "Service/Sources/EDOValueObject.h"
+#import "Service/Sources/NSKeyedUnarchiver+EDOAdditions.h"
 
 static NSString *const kEDOObjectCoderPortKey = @"edoServicePort";
 static NSString *const kEDOObjectCoderRemoteAddressKey = @"edoRemoteAddress";
@@ -68,17 +69,25 @@ static BOOL IsFromSameProcess(id object1, id object2);
 }
 
 - (instancetype)initWithCoder:(NSCoder *)aDecoder {
+  // Keep _local = YES until decoding finishes so a mid-init exception never triggers cache
+  // eviction or a remote release request with a nil port inside -dealloc.
+  _local = YES;
+  if (aDecoder.edo_restricted) {
+    self = nil;
+    [NSException raise:NSInvalidUnarchiveOperationException
+                format:@"EDOObject is not allowed on a restricted service."];
+  }
   NSAssert(sizeof(EDOPointerType) >= sizeof(void *), @"The pointer size is not big enough.");
   _servicePort = [aDecoder decodeObjectOfClass:[EDOServicePort class]
                                         forKey:kEDOObjectCoderPortKey];
   _remoteAddress = [aDecoder decodeInt64ForKey:kEDOObjectCoderRemoteAddressKey];
   _remoteClass = [aDecoder decodeInt64ForKey:kEDOObjectCoderRemoteClassKey];
   _className = [aDecoder decodeObjectOfClass:[NSString class] forKey:kEDOObjectCoderClassNameKey];
-  _local = NO;
   _processUUID = [aDecoder decodeObjectOfClass:[NSString class]
                                         forKey:kEDOObjectCoderProcessUUIDKey];
   _countedByHost = [aDecoder decodeBoolForKey:kEDOObjectCoderCountedByHostKey];
   _hostCountedVend = NO;
+  _local = NO;
   return self;
 }
 
@@ -165,15 +174,17 @@ static BOOL IsFromSameProcess(id object1, id object2);
 }
 
 - (void)dealloc {
-  // Send a release message only when the object is not from the same process.
-  if (![self isLocal] && ![self isLocalEdo]) {
+  // Send a release message only when the object is not from the same process and decoded a valid
+  // host port.
+  EDOHostPort *hostPort = _servicePort.hostPort;
+  if (![self isLocal] && ![self isLocalEdo] && hostPort) {
     // Evict the distant-object cache entry only if it still refers to self (or weak lookup is nil).
     [EDOClientService removeDistantObjectReferenceForObject:self];
     @try {
       EDOObjectReleaseRequest *request =
           _countedByHost ? [EDOObjectReleaseRequest requestWithCountedRemoteAddress:_remoteAddress]
                          : [EDOObjectReleaseRequest requestWithRemoteAddress:_remoteAddress];
-      [EDOClientService sendSynchronousRequest:request onPort:_servicePort.hostPort];
+      [EDOClientService sendSynchronousRequest:request onPort:hostPort];
     } @catch (NSException *e) {
       // There's an error with the service or most likely it's dead.
       // TODO(haowoo): Convert the exception to NSError and handle it accordingly.

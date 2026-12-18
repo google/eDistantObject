@@ -15,6 +15,8 @@
 //
 #import <Foundation/Foundation.h>
 
+NS_ASSUME_NONNULL_BEGIN
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,8 +32,16 @@ extern "C" {
  *
  * @return The NSMethodSignature instance that describes the method.
  */
-NSMethodSignature *EDOGetMethodSignature(id target, SEL sel);
+NSMethodSignature *_Nullable EDOGetMethodSignature(id _Nullable target, SEL _Nullable sel);
+
+/**
+ * Returns whether @c object is an instance of @c expectedClass (or a subclass),
+ * walking its runtime class hierarchy without sending messages to @c object.
+ */
+BOOL EDOObjectIsInstanceOfClass(id _Nullable object, Class _Nonnull expectedClass);
 
 #ifdef __cplusplus
 }  // extern "C"
 #endif
+
+NS_ASSUME_NONNULL_END

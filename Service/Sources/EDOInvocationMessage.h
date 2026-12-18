@@ -47,7 +47,7 @@ typedef EDOParameter EDOBoxedValueType;
  */
 + (instancetype)requestWithTarget:(EDOPointerType)target
                          selector:(SEL _Nullable)selector
-                        arguments:(NSArray *)arguments
+                        arguments:(NSArray<id> *)arguments
                          hostPort:(EDOHostPort *)hostPort
                     returnByValue:(BOOL)returnByValue;
 

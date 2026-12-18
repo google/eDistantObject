@@ -30,6 +30,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property(readonly) id rootLocalObject;
 /** The executor to handle the request. */
 @property(readonly) EDOExecutor *executor;
+/**
+ * Whether the service is restricted to an explicit selector allowlist, see
+ * +[EDOHostService serviceWithPort:rootObject:queue:allowedSelectorNames:].
+ */
+@property(readonly, getter=isRestricted) BOOL restricted;
+/**
+ * Whether the service answers class requests. A restricted service does not, see
+ * +[EDOHostService serviceWithPort:rootObject:queue:allowedSelectorNames:].
+ */
+@property(readonly) BOOL allowsClassRequests;
 
 /** Gets the @c EDOHostService for the current running queue as an executing queue. */
 + (nullable instancetype)serviceForCurrentExecutingQueue;
@@ -87,6 +97,17 @@ NS_ASSUME_NONNULL_BEGIN
  *         not known to this service.
  */
 - (nullable id)localObjectForRemoteAddress:(EDOPointerType)remoteAddress;
+
+/**
+ * Returns whether a remote client may invoke the selector named @c selectorName, or fetch its
+ * method signature, on an object vended by this service.
+ *
+ * @param selectorName The selector name decoded from a remote request, or @c nil for a block
+ *                     invocation.
+ * @return @c YES for any name if the service is not restricted. If it is restricted, @c YES only
+ *         if @c selectorName is a string and one of the allowed selector names.
+ */
+- (BOOL)allowsSelectorName:(nullable NSString *)selectorName;
 
 /**
  * Decrements the per-vend reference count for the object at @c remoteAddress and removes it from

@@ -18,6 +18,7 @@
 
 #include <objc/runtime.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #import "Channel/Sources/EDOHostPort.h"
 #import "Service/Sources/EDOBlockObject.h"
@@ -34,6 +35,7 @@
 #import "Service/Sources/EDOServiceException.h"
 #import "Service/Sources/EDOServicePort.h"
 #import "Service/Sources/EDOServiceRequest.h"
+#import "Service/Sources/NSKeyedUnarchiver+EDOAdditions.h"
 #import "Service/Sources/NSObject+EDOParameter.h"
 #import "Service/Sources/NSObject+EDOValue.h"
 
@@ -199,8 +201,13 @@ static EDORemoteException *CreateRemoteException(id localException) {
     _returnValue = value;
     _exception = exception;
     _outValues = outValues;
-    _returnRetained = MethodTypeOfRetainsReturn(request.selectorName.UTF8String, targetClass) !=
-                      EDOMethodFamilyNone;
+    // The client reads this flag only when there is no exception. Leaving it unset for an
+    // exception also keeps the selector name of a rejected request, which may be any object, from
+    // being used.
+    if (!exception) {
+      _returnRetained = MethodTypeOfRetainsReturn(request.selectorName.UTF8String, targetClass) !=
+                        EDOMethodFamilyNone;
+    }
   }
   return self;
 }
@@ -213,7 +220,7 @@ static EDORemoteException *CreateRemoteException(id localException) {
                                           forKey:kEDOInvocationCoderReturnValueKey];
     _exception = [aDecoder decodeObjectOfClass:[EDORemoteException class]
                                         forKey:kEDOInvocationCoderExceptionKey];
-    NSSet *anyClasses =
+    NSSet<Class> *anyClasses =
         [NSSet setWithObjects:[EDOBlockObject class], [NSObject class], [EDOObject class], nil];
     _outValues = [aDecoder decodeObjectOfClasses:anyClasses forKey:kEDOInvocationCoderOutValuesKey];
   }
@@ -245,7 +252,7 @@ static EDORemoteException *CreateRemoteException(id localException) {
 
 + (instancetype)requestWithTarget:(EDOPointerType)target
                          selector:(SEL)selector
-                        arguments:(NSArray *)arguments
+                        arguments:(NSArray<id> *)arguments
                          hostPort:(EDOHostPort *)hostPort
                     returnByValue:(BOOL)returnByValue {
   return [[self alloc] initWithTarget:target
@@ -262,7 +269,7 @@ static EDORemoteException *CreateRemoteException(id localException) {
                               service:(EDOHostService *)service {
   NSMethodSignature *signature = invocation.methodSignature;
   char const *returnType = signature.methodReturnType;
-  if (EDO_IS_POINTER(returnType)) {
+  if (EDOIsPointerReturnType(returnType)) {
     NSString *errorMessage =
         [NSString stringWithFormat:
                       @"Failed to make remote invocation to [%@ %@]: the return type is a pointer!",
@@ -293,7 +300,7 @@ static EDORemoteException *CreateRemoteException(id localException) {
       // Convert and pass the value as an object and decode it on remote side.
       value = objRef ? BOX_VALUE(*objRef, target, service, nil)
                      : [EDOBoxedValueType parameterForDoublePointerNullValue];
-    } else if (EDO_IS_POINTER(ctype)) {
+    } else if (EDOIsRawPointerType(ctype)) {
       void *objRef;
       [invocation getArgument:&objRef atIndex:i];
 
@@ -342,6 +349,20 @@ static EDORemoteException *CreateRemoteException(id localException) {
     NSAssert([request isKindOfClass:[EDOInvocationRequest class]],
              @"EDOInvocationRequest is expected.");
     EDOHostPort *hostPort = request.hostPort;
+    // Check the allowlist before resolving the target address so disallowed selectors cannot probe
+    // tracked addresses or acquire the local-objects queue.
+    if (service && ![service allowsSelectorName:request.selectorName]) {
+      // The rejected name is left out of the reason: it may not even be a string.
+      EDORemoteException *remoteException = [[EDORemoteException alloc]
+              initWithName:EDOServiceGenericException
+                    reason:@"The selector is not allowed by this restricted service."
+          callStackSymbols:@[]];
+      return [EDOInvocationResponse responseWithReturnValue:nil
+                                                  exception:remoteException
+                                                  outValues:nil
+                                                 forRequest:request
+                                                targetClass:Nil];
+    }
     // Resolve the wire address against tracked objects before any pointer cast or
     // NSSelectorFromString call, so untracked addresses are rejected without dereferencing or
     // interning untrusted selector names.
@@ -385,33 +406,54 @@ static EDORemoteException *CreateRemoteException(id localException) {
       id __unsafe_unretained *outObjects = (id __unsafe_unretained *)alloca(outObjectsSize);
       memset(outObjects, 0, outObjectsSize);
 
-      // TODO(haowoo): Throw a proper exception.
-      NSAssert(arguments.count == numOfArgs - firstArgumentIndex,
-               @"The expected number of arguments is not matched.");
+      NSUInteger expectedArgCount = numOfArgs - firstArgumentIndex;
+      BOOL hasValidArgumentsArray = EDOObjectIsInstanceOfClass(arguments, [NSArray class]);
+      if ((arguments && !hasValidArgumentsArray) || arguments.count != expectedArgCount) {
+        [NSException raise:EDOServiceGenericException
+                    format:@"Expected %lu arguments. Received %lu arguments.",
+                           (unsigned long)expectedArgCount,
+                           (unsigned long)(hasValidArgumentsArray ? arguments.count : 0)];
+      }
 
       for (NSUInteger curArgIdx = firstArgumentIndex; curArgIdx < numOfArgs; ++curArgIdx) {
         EDOBoxedValueType *argument = arguments[curArgIdx - firstArgumentIndex];
 
-        // TODO(haowoo): Handle errors if the primitive type isn't matched with the remote argument.
         char const *ctype = [methodSignature getArgumentTypeAtIndex:curArgIdx];
-        NSAssert(EDO_IS_OBJPOINTER(ctype) ||
-                     (EDO_IS_OBJECT(ctype) && EDO_IS_OBJECT(argument.objCType)) ||
-                     (EDO_IS_CLASS(ctype) && EDO_IS_OBJECT(argument.objCType)) ||
-                     strcmp(ctype, argument.objCType) == 0 ||
-                     (EDO_IS_POINTER(ctype) && argument.value == NULL),
-                 @"The argument type is not matched (%s : %s).", ctype, argument.objCType);
+        if (!EDOObjectIsInstanceOfClass(argument, [EDOParameter class])) {
+          [NSException raise:EDOServiceGenericException
+                      format:@"The argument at index %lu is not an EDOParameter.",
+                             (unsigned long)curArgIdx];
+        }
+        char const *argType = argument.objCType;
+        if (!argType || argType[0] == '\0') {
+          [NSException raise:EDOServiceGenericException
+                      format:@"The argument at index %lu is missing an Objective-C type.",
+                             (unsigned long)curArgIdx];
+        }
+        BOOL typeMatches =
+            EDO_IS_OBJPOINTER(ctype) || (EDO_IS_OBJECT(ctype) && EDO_IS_OBJECT(argType)) ||
+            (EDO_IS_CLASS(ctype) && EDO_IS_OBJECT(argType)) ||
+            strcmp(EDOUnqualifiedTypeEncoding(ctype), EDOUnqualifiedTypeEncoding(argType)) == 0 ||
+            (EDOIsRawPointerType(ctype) && argument.value == nil);
+        if (!typeMatches) {
+          [NSException raise:EDOServiceGenericException
+                      format:@"The argument type does not match (%s : %s).", ctype, argType];
+        }
 
         if (EDO_IS_OBJPOINTER(ctype)) {
-          NSAssert(EDO_IS_OBJECT(argument.objCType),
-                   @"The argument should be id type for object pointer but (%s) instead.",
-                   argument.objCType);
+          if (!EDO_IS_OBJECT(argType)) {
+            [NSException raise:EDOServiceGenericException
+                        format:@"The argument should be id type for object pointer but (%s) "
+                               @"instead.",
+                               argType];
+          }
 
           // The local buffer to save the pointer to the object. We need to inspect if the object
           // from the remote process can be unwrapped into a local object and then use the local
           // buffer for the outvar (i.e. NSError **) argument.
           id __unsafe_unretained *objRef = NULL;
           if (![argument isDoublePointerNullValue]) {
-            [argument getValue:&outObjects[curArgIdx]];
+            [argument getValue:&outObjects[curArgIdx] size:sizeof(outObjects[curArgIdx])];
             objRef = &outObjects[curArgIdx];
           }
           if (objRef && *objRef) {
@@ -421,9 +463,21 @@ static EDORemoteException *CreateRemoteException(id localException) {
           [invocation setArgument:&objRef atIndex:curArgIdx];
         } else if (EDO_IS_OBJECT_OR_CLASS(ctype)) {
           id __unsafe_unretained obj;
-          [argument getValue:&obj];
+          [argument getValue:&obj size:sizeof(obj)];
           obj = [EDOClientService unwrappedObjectFromObject:obj];
           obj = [EDOClientService cachedEDOFromObjectUpdateIfNeeded:obj];
+
+          if (service.restricted) {
+            const char *unqualifiedType = EDOUnqualifiedTypeEncoding(ctype);
+            // Objective-C block type encoding is "@?" (_C_ID followed by _C_UNDEF).
+            if (unqualifiedType[0] == _C_ID && unqualifiedType[1] == _C_UNDEF && obj &&
+                ![EDOBlockObject isBlock:obj]) {
+              [NSException raise:EDOServiceGenericException format:@"Expected a block argument."];
+            }
+            if (EDO_IS_CLASS(ctype) && obj && !class_isMetaClass(object_getClass(obj))) {
+              [NSException raise:EDOServiceGenericException format:@"Expected a Class argument."];
+            }
+          }
 
           // Add weakly referenced object to the host dictionary.
           if ([[obj class] isEqual:[EDOObject class]] && ((EDOObject *)obj).weaklyReferenced) {
@@ -431,13 +485,54 @@ static EDORemoteException *CreateRemoteException(id localException) {
           }
 
           [invocation setArgument:&obj atIndex:curArgIdx];
+        } else if (EDOIsRawPointerType(ctype)) {
+          if (argument.value != nil) {
+            [NSException raise:EDOServiceGenericException
+                        format:@"Non-nil C pointer argument is not supported (%s).", ctype];
+          }
+          void *nullPtr = NULL;
+          [invocation setArgument:&nullPtr atIndex:curArgIdx];
         } else {
+          if (service.restricted) {
+            if (EDO_IS_SELECTOR(ctype)) {
+              if (argument.value != nil &&
+                  ![service allowsSelectorName:(NSString *)argument.value]) {
+                [NSException raise:EDOServiceGenericException
+                            format:@"The selector argument is not allowed by this restricted "
+                                   @"service."];
+              }
+            } else if (EDOAggregateContainsUnsafeField(ctype)) {
+              [NSException raise:EDOServiceGenericException
+                          format:@"Aggregate argument with pointer or object fields is not "
+                                 @"supported on a restricted service (%s).",
+                                 ctype];
+            }
+          }
           NSUInteger valueSize = 0;
-          NSGetSizeAndAlignment(argument.objCType, &valueSize, NULL);
-          void *argBuffer = alloca(valueSize);
-          [argument getValue:argBuffer];
-          [invocation setArgument:argBuffer atIndex:curArgIdx];
+          NSGetSizeAndAlignment(ctype, &valueSize, NULL);
+          void *argBuffer = valueSize > 0 ? calloc(1, valueSize) : NULL;
+          if (valueSize > 0 && !argBuffer) {
+            [NSException raise:NSMallocException
+                        format:@"Failed to allocate %lu bytes for argument (%s).",
+                               (unsigned long)valueSize, ctype];
+          }
+          @try {
+            [argument getValue:argBuffer size:valueSize];
+            if (valueSize > 0) {
+              [invocation setArgument:argBuffer atIndex:curArgIdx];
+            }
+          } @finally {
+            free(argBuffer);
+          }
         }
+      }
+
+      if (methodSignature.methodReturnLength > 0 &&
+          EDOIsPointerReturnType(methodSignature.methodReturnType)) {
+        // Reject pointer returns before invoking so the target method never runs.
+        [NSException
+             raise:EDOServiceGenericException
+            format:@"Doesn't support pointer returns (%s).", methodSignature.methodReturnType];
       }
 
       [invocation invoke];
@@ -481,9 +576,10 @@ static EDORemoteException *CreateRemoteException(id localException) {
               CFBridgingRelease((__bridge void *)obj);
             }
           }
-        } else if (EDO_IS_POINTER(returnType)) {
-          // We don't/can't support the plain memory access.
-          NSAssert(NO, @"Doesn't support pointer returns and it should be caught at client.");
+        } else if (EDOIsPointerReturnType(returnType)) {
+          // We don't/can't support plain memory access.
+          [NSException raise:EDOServiceGenericException
+                      format:@"Doesn't support pointer returns (%s).", returnType];
         } else {
           void *returnBuf = alloca(length);
           [invocation getReturnValue:returnBuf];
@@ -517,7 +613,7 @@ static EDORemoteException *CreateRemoteException(id localException) {
 
 - (instancetype)initWithTarget:(EDOPointerType)target
                       selector:(SEL)selector
-                     arguments:(NSArray *)arguments
+                     arguments:(NSArray<id> *)arguments
                       hostPort:(EDOHostPort *)hostPort
                  returnByValue:(BOOL)returnByValue {
   self = [super init];
@@ -534,12 +630,27 @@ static EDORemoteException *CreateRemoteException(id localException) {
 - (instancetype)initWithCoder:(NSCoder *)aDecoder {
   self = [super initWithCoder:aDecoder];
   if (self) {
-    NSSet *anyClasses =
-        [NSSet setWithObjects:[EDOBlockObject class], [EDOObject class], [NSObject class], nil];
     _target = [aDecoder decodeInt64ForKey:kEDOInvocationCoderTargetKey];
     _selectorName = [aDecoder decodeObjectOfClass:[NSString class]
                                            forKey:kEDOInvocationCoderSelectorNameKey];
-    _arguments = [aDecoder decodeObjectOfClasses:anyClasses forKey:kEDOInvocationCoderArgumentsKey];
+    if (aDecoder.edo_restricted) {
+      if ([aDecoder edo_allowsSelectorName:_selectorName]) {
+        NSSet<Class> *argumentClasses =
+            [NSSet setWithObjects:[NSArray class], [EDOParameter class], nil];
+        id decodedArguments = [aDecoder decodeObjectOfClasses:argumentClasses
+                                                       forKey:kEDOInvocationCoderArgumentsKey];
+        if (decodedArguments && !EDOObjectIsInstanceOfClass(decodedArguments, [NSArray class])) {
+          [NSException raise:NSInvalidUnarchiveOperationException
+                      format:@"EDOInvocationRequest arguments must be an NSArray."];
+        }
+        _arguments = decodedArguments;
+      }
+    } else {
+      NSSet<Class> *anyClasses =
+          [NSSet setWithObjects:[EDOBlockObject class], [EDOObject class], [NSObject class], nil];
+      _arguments = [aDecoder decodeObjectOfClasses:anyClasses
+                                            forKey:kEDOInvocationCoderArgumentsKey];
+    }
     _hostPort = [aDecoder decodeObjectOfClass:[EDOHostPort class]
                                        forKey:kEDOInvocationCoderHostPortKey];
     _returnByValue = [aDecoder decodeBoolForKey:kEDOInvocationReturnByValueKey];

@@ -18,6 +18,7 @@
 
 #include <objc/runtime.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #import "Channel/Sources/EDOChannel.h"
 #import "Channel/Sources/EDOHostPort.h"
@@ -36,6 +37,7 @@
 #import "Service/Sources/EDOObject+Private.h"
 #import "Service/Sources/EDOObject.h"
 #import "Service/Sources/EDOObjectReleaseMessage.h"
+#import "Service/Sources/EDORuntimeUtils.h"
 #import "Service/Sources/EDOServiceError.h"
 #import "Service/Sources/EDOServicePort.h"
 #import "Service/Sources/EDOServiceRequest.h"
@@ -144,6 +146,15 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   NSArray<EDOWeakReference *> *_originatingWeakQueues;
   /** Tracks whether @c -invalidate / teardown has run so lazy @c -port does not re-register. */
   BOOL _invalidated;
+  /** Active channels mapped to their receive handlers, guarded by @c @synchronized(self). */
+  NSMapTable<id<EDOChannel>, EDOChannelReceiveHandler> *_channelHandlers;
+  /** Channels currently processing a request, guarded by @c @synchronized(self). */
+  NSMutableSet<id<EDOChannel>> *_inFlightChannels;
+  /**
+   * The names of the selectors remote clients may invoke, or @c nil if the service is not
+   * restricted. It never changes after initialization.
+   */
+  NSSet<NSString *> *_allowedSelectorNames;
 }
 
 @synthesize port = _port;
@@ -227,7 +238,25 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                               queue:queue
                        deviceSerial:nil
             deviceConnectionTimeout:0
-                 deviceErrorHandler:nil];
+                 deviceErrorHandler:nil
+               allowedSelectorNames:nil];
+}
+
++ (nullable instancetype)serviceWithPort:(UInt16)port
+                              rootObject:(id)object
+                                   queue:(dispatch_queue_t)queue
+                    allowedSelectorNames:(NSSet<NSString *> *)allowedSelectorNames {
+  if (allowedSelectorNames.count == 0) {
+    return nil;
+  }
+  return [[self alloc] initWithPort:port
+                         rootObject:object
+                        serviceName:nil
+                              queue:queue
+                       deviceSerial:nil
+            deviceConnectionTimeout:0
+                 deviceErrorHandler:nil
+               allowedSelectorNames:allowedSelectorNames];
 }
 
 + (instancetype)serviceWithRegisteredName:(NSString *)name
@@ -239,7 +268,8 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                               queue:queue
                        deviceSerial:nil
             deviceConnectionTimeout:0
-                 deviceErrorHandler:nil];
+                 deviceErrorHandler:nil
+               allowedSelectorNames:nil];
 }
 
 + (instancetype)serviceWithName:(NSString *)name
@@ -267,7 +297,30 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                                                  queue:queue
                                           deviceSerial:deviceSerial
                                deviceConnectionTimeout:seconds
-                                    deviceErrorHandler:errorHandler];
+                                    deviceErrorHandler:errorHandler
+                                  allowedSelectorNames:nil];
+  [service edo_registerServiceAsyncOnDevice];
+  return service;
+}
+
++ (nullable instancetype)serviceWithName:(NSString *)name
+                        registerToDevice:(NSString *)deviceSerial
+                              rootObject:(nullable id)rootObject
+                                   queue:(dispatch_queue_t)queue
+                                 timeout:(NSTimeInterval)seconds
+                            errorHandler:(nullable void (^)(NSError *))errorHandler
+                    allowedSelectorNames:(NSSet<NSString *> *)allowedSelectorNames {
+  if (allowedSelectorNames.count == 0) {
+    return nil;
+  }
+  EDOHostService *service = [[self alloc] initWithPort:0
+                                            rootObject:rootObject
+                                           serviceName:name
+                                                 queue:queue
+                                          deviceSerial:deviceSerial
+                               deviceConnectionTimeout:seconds
+                                    deviceErrorHandler:errorHandler
+                                  allowedSelectorNames:allowedSelectorNames];
   [service edo_registerServiceAsyncOnDevice];
   return service;
 }
@@ -278,10 +331,13 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                        queue:(dispatch_queue_t)queue
                 deviceSerial:(NSString *)deviceSerial
      deviceConnectionTimeout:(NSTimeInterval)deviceConnectionTimeout
-          deviceErrorHandler:(nullable void (^)(NSError *))deviceErrorHandler {
+          deviceErrorHandler:(nullable void (^)(NSError *))deviceErrorHandler
+        allowedSelectorNames:(nullable NSSet<NSString *> *)allowedSelectorNames {
   self = [super init];
   if (self) {
     _registeredToDevice = NO;
+    // Set this before the service can receive its first request.
+    _allowedSelectorNames = [allowedSelectorNames copy];
     _localObjects = [[NSMutableDictionary alloc] init];
     _localObjectsCounts = [[NSMutableDictionary alloc] init];
     _localObjectsSyncQueue =
@@ -294,6 +350,10 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
     _handlerSet = [[NSMutableSet alloc] init];
     _handlerSyncQueue =
         dispatch_queue_create("com.google.edo.service.handlers", DISPATCH_QUEUE_SERIAL);
+    _channelHandlers = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory |
+                                                          NSPointerFunctionsObjectPointerPersonality
+                                             valueOptions:NSPointerFunctionsStrongMemory];
+    _inFlightChannels = [[NSMutableSet alloc] init];
 
     _executionQueue = queue;
     _executor = [[EDOExecutor alloc] initWithQueue:queue];
@@ -352,12 +412,26 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   EDOSocket *listenSocket = nil;
   EDOServicePort *port = nil;
   BOOL shouldTeardown = NO;
+  NSMutableArray<id<EDOChannel>> *idleChannels = [[NSMutableArray alloc] init];
+  NSMutableArray<EDOChannelReceiveHandler> *idleHandlers = [[NSMutableArray alloc] init];
   @synchronized(self) {
     if (!_invalidated) {
       _invalidated = YES;
       shouldTeardown = YES;
       listenSocket = _listenSocket;
       port = _port;
+      for (id<EDOChannel> activeChannel in _channelHandlers) {
+        if (![_inFlightChannels containsObject:activeChannel]) {
+          [idleChannels addObject:activeChannel];
+          EDOChannelReceiveHandler handler = [_channelHandlers objectForKey:activeChannel];
+          if (handler) {
+            [idleHandlers addObject:handler];
+          }
+        }
+      }
+      for (id<EDOChannel> idleChannel in idleChannels) {
+        [_channelHandlers removeObjectForKey:idleChannel];
+      }
       if (!fromDealloc) {
         // Weak entries in edo_activeServices zero automatically when deallocation begins, so only
         // explicit -invalidate calls remove self from edo_activeServices.
@@ -369,6 +443,19 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   }
   if (!shouldTeardown) {
     return;
+  }
+  if (!fromDealloc && idleHandlers.count > 0) {
+    dispatch_queue_t handlerSyncQueue = self.handlerSyncQueue;
+    if (handlerSyncQueue) {
+      dispatch_sync(handlerSyncQueue, ^{
+        for (EDOChannelReceiveHandler handler in idleHandlers) {
+          [self.handlerSet removeObject:handler];
+        }
+      });
+    }
+  }
+  for (id<EDOChannel> idleChannel in idleChannels) {
+    [idleChannel invalidate];
   }
   if (listenSocket.valid) {
     [EDOHostNamingService.sharedService removeServicePort:port];
@@ -550,6 +637,24 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   return object;
 }
 
+- (BOOL)isRestricted {
+  return _allowedSelectorNames != nil;
+}
+
+- (BOOL)allowsClassRequests {
+  return _allowedSelectorNames == nil;
+}
+
+- (BOOL)allowsSelectorName:(NSString *)selectorName {
+  if (!_allowedSelectorNames) {
+    return YES;
+  }
+  // Check the runtime class directly so SEL parameter values or in-memory impersonators that
+  // answer -hash and -isEqual: like a string cannot match the allowlist.
+  return EDOObjectIsInstanceOfClass(selectorName, [NSString class]) &&
+         [_allowedSelectorNames containsObject:selectorName];
+}
+
 - (BOOL)releaseObjectWithAddress:(EDOPointerType)remoteAddress {
   NSNumber *edoKey = [NSNumber numberWithLongLong:remoteAddress];
   __block id removedObject = nil;
@@ -621,10 +726,18 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                                               NSError *error) {
     EDOChannelReceiveHandler strongHandlerBlock = weakHandlerBlock;
     EDOHostService *strongSelf = weakSelf;
+    BOOL isInvalidated = NO;
+    if (strongSelf) {
+      @synchronized(strongSelf) {
+        isInvalidated = strongSelf->_invalidated;
+      }
+    }
     NSException *exception;
     // TODO(haowoo): Add the proper error handler.
-    NSCAssert(error == nil, @"Failed to receive the data (%d) for %@.",
-              strongSelf.port.hostPort.port, error);
+    if (strongSelf && !isInvalidated && !strongSelf.restricted) {
+      NSCAssert(error == nil, @"Failed to receive the data (%d) for %@.",
+                strongSelf.port.hostPort.port, error);
+    }
 
     // There are 3 situations this branch is entered:
     // 1. The client side close the connection.
@@ -640,11 +753,16 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
       } else {
         NSLog(@"[eDistantObject] The channel is closed from the other side.");
       }
-      dispatch_queue_t handlerSyncQueue = strongSelf.handlerSyncQueue;
-      if (handlerSyncQueue) {
-        dispatch_sync(handlerSyncQueue, ^{
-          [strongSelf.handlerSet removeObject:strongHandlerBlock];
-        });
+      if (strongSelf) {
+        @synchronized(strongSelf) {
+          [strongSelf->_channelHandlers removeObjectForKey:targetChannel];
+        }
+        dispatch_queue_t handlerSyncQueue = strongSelf.handlerSyncQueue;
+        if (handlerSyncQueue) {
+          dispatch_sync(handlerSyncQueue, ^{
+            [strongSelf.handlerSet removeObject:strongHandlerBlock];
+          });
+        }
       }
 
       // This branch only happens to the eDO host that runs on OSX host and acceepts connection from
@@ -657,22 +775,66 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
       }
       return;
     }
+
+    // Never decode wire data after the service has been deallocated or invalidated; in
+    // particular, a nil strongSelf must not fall back to unrestricted unarchiving.
+    BOOL shouldAccept = NO;
+    if (strongSelf) {
+      @synchronized(strongSelf) {
+        if (!strongSelf->_invalidated) {
+          shouldAccept = YES;
+          [strongSelf->_inFlightChannels addObject:targetChannel];
+        } else {
+          [strongSelf->_channelHandlers removeObjectForKey:targetChannel];
+        }
+      }
+    }
+    if (!shouldAccept) {
+      dispatch_queue_t handlerSyncQueue = strongSelf.handlerSyncQueue;
+      if (handlerSyncQueue) {
+        dispatch_sync(handlerSyncQueue, ^{
+          [strongSelf.handlerSet removeObject:strongHandlerBlock];
+        });
+      }
+      [targetChannel invalidate];
+      return;
+    }
+
     EDOServiceRequest *request;
+    BOOL matchesService = NO;
+    NSSet<NSString *> *allowedSelectorNames = strongSelf->_allowedSelectorNames;
 
     @try {
-      request = [NSKeyedUnarchiver edo_unarchiveObjectWithData:data];
+      if (allowedSelectorNames) {
+        request =
+            [NSKeyedUnarchiver edo_unarchiveObjectOfClasses:EDOHostService.restrictedRequestClasses
+                                                   fromData:data
+                                       allowedSelectorNames:allowedSelectorNames];
+      } else {
+        request = [NSKeyedUnarchiver edo_unarchiveObjectWithData:data];
+      }
+      matchesService = [request matchesService:strongSelf.port];
     } @catch (NSException *e) {
       // TODO(haowoo): Handle exceptions in a better way.
       exception = e;
+      request = nil;
     }
-    if (![request matchesService:strongSelf.port]) {
+    if (!matchesService) {
+      @synchronized(strongSelf) {
+        [strongSelf->_inFlightChannels removeObject:targetChannel];
+        [strongSelf->_channelHandlers removeObjectForKey:targetChannel];
+      }
       // TODO(ynzhang): With better error handling, we may not throw exception in this
       // case but return an error response.
       NSError *error;
 
       if (!request) {
         // Error caused by the unarchiving process.
-        error = [NSError errorWithDomain:exception.reason code:0 userInfo:nil];
+        NSDictionary<NSErrorUserInfoKey, id> *userInfo =
+            exception.reason ? @{NSLocalizedFailureReasonErrorKey : exception.reason} : nil;
+        error = [NSError errorWithDomain:EDOServiceErrorDomain
+                                    code:EDOServiceErrorRequestNotHandled
+                                userInfo:userInfo];
       } else {
         error = [NSError errorWithDomain:NSPOSIXErrorDomain code:0 userInfo:nil];
       }
@@ -686,19 +848,33 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
                 [strongSelf.handlerSet removeObject:strongHandlerBlock];
               });
             }
+            [targetChannel invalidate];
           }];
     } else {
-      // For release request, we don't handle it in executor since response is not
-      // needed for this request. The request handler will process this request
-      // properly in its own queue.
+      // For release request, we don't handle it in executor since response is not needed. On
+      // unrestricted services, the request handler processes it in its own queue; restricted
+      // services ignore it so remote peers cannot evict tracked objects prematurely.
       if ([request class] == [EDOObjectReleaseRequest class]) {
-        dispatch_queue_t executionQueue = strongSelf.executionQueue;
-        if (executionQueue) {
-          dispatch_async(executionQueue, ^{
-            [EDOObjectReleaseRequest requestHandler](request, weakSelf);
-          });
+        if (!allowedSelectorNames) {
+          dispatch_queue_t executionQueue = strongSelf.executionQueue;
+          if (executionQueue) {
+            dispatch_async(executionQueue, ^{
+              [EDOObjectReleaseRequest requestHandler](request, weakSelf);
+            });
+          } else {
+            [EDOObjectReleaseRequest requestHandler](request, strongSelf);
+          }
+        }
+        if ([strongSelf edo_finishRequestOnChannel:targetChannel sendError:nil]) {
+          [targetChannel receiveDataWithHandler:strongHandlerBlock];
         } else {
-          [EDOObjectReleaseRequest requestHandler](request, strongSelf);
+          dispatch_queue_t handlerSyncQueue = strongSelf.handlerSyncQueue;
+          if (handlerSyncQueue) {
+            dispatch_sync(handlerSyncQueue, ^{
+              [strongSelf.handlerSet removeObject:strongHandlerBlock];
+            });
+          }
+          [targetChannel invalidate];
         }
       } else {
         // Health check for the channel.
@@ -721,11 +897,40 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
         }
 
         response = response ?: [EDOErrorResponse unhandledErrorResponseForRequest:request];
-        NSData *responseData = [NSKeyedArchiver edo_archivedDataWithObject:response];
-        [targetChannel sendData:responseData withCompletionHandler:nil];
-      }
-      if ([strongSelf edo_shouldReceiveData:channel]) {
-        [targetChannel receiveDataWithHandler:strongHandlerBlock];
+        NSData *responseData = nil;
+        @try {
+          responseData = [NSKeyedArchiver edo_archivedDataWithObject:response];
+        } @catch (NSException *archiveException) {
+          NSDictionary<NSErrorUserInfoKey, id> *userInfo =
+              archiveException.reason
+                  ? @{NSLocalizedFailureReasonErrorKey : archiveException.reason}
+                  : nil;
+          NSError *archiveError = [NSError errorWithDomain:EDOServiceErrorDomain
+                                                      code:EDOServiceErrorRequestNotHandled
+                                                  userInfo:userInfo];
+          EDOServiceResponse *errorResponse = [EDOErrorResponse errorResponse:archiveError
+                                                                   forRequest:request];
+          responseData = [NSKeyedArchiver edo_archivedDataWithObject:errorResponse];
+        }
+        // Keep targetChannel in _inFlightChannels until sendData: finishes so a concurrent
+        // -invalidate cannot close the channel before the reply is written.
+        [targetChannel sendData:responseData
+            withCompletionHandler:^(id<EDOChannel> _Nonnull _channel,
+                                    NSError *_Nullable sendError) {
+              EDOHostService *completionSelf = weakSelf;
+              if (completionSelf && [completionSelf edo_finishRequestOnChannel:targetChannel
+                                                                     sendError:sendError]) {
+                [targetChannel receiveDataWithHandler:strongHandlerBlock];
+              } else {
+                dispatch_queue_t handlerSyncQueue = completionSelf.handlerSyncQueue;
+                if (handlerSyncQueue) {
+                  dispatch_sync(handlerSyncQueue, ^{
+                    [completionSelf.handlerSet removeObject:strongHandlerBlock];
+                  });
+                }
+                [targetChannel invalidate];
+              }
+            }];
       }
     }
     // Channel will be released and invalidated if service becomes invalid. So the
@@ -738,13 +943,28 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   receiveHandler = [receiveHandler copy];
   weakHandlerBlock = receiveHandler;
 
-  // The channel is strongly referenced in receiveHandler until the channel or the host service is
-  // invalidated.
-  [channel receiveDataWithHandler:receiveHandler];
-
   dispatch_sync(self.handlerSyncQueue, ^{
     [self.handlerSet addObject:receiveHandler];
   });
+
+  BOOL invalidated = NO;
+  @synchronized(self) {
+    invalidated = _invalidated;
+    if (!invalidated) {
+      [_channelHandlers setObject:receiveHandler forKey:channel];
+    }
+  }
+  if (invalidated) {
+    dispatch_sync(self.handlerSyncQueue, ^{
+      [self.handlerSet removeObject:receiveHandler];
+    });
+    [channel invalidate];
+    return;
+  }
+
+  // The channel is strongly referenced in receiveHandler until the channel or the host service is
+  // invalidated.
+  [channel receiveDataWithHandler:receiveHandler];
 }
 
 - (EDOSocket *)edo_createListenSocket:(UInt16)port {
@@ -784,7 +1004,7 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   dispatch_queue_t backgroundQueue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
 
   // Keep trying to register the service before timeout. Using dispatch_after instead of CFRunloop
-  // since there is no source/timer by default for runloop of a backgroud thread.
+  // since there is no source/timer by default for runloop of a background thread.
   __block __weak void (^weakServiceRegistrationBlock)(void);
   void (^serviceRegistrationBlock)(void) = serviceRegistrationBlock = ^void(void) {
     if (!self.keepDeviceConnection) {
@@ -866,18 +1086,85 @@ static void EDOClearQueueSpecificIfOwned(dispatch_queue_t queue, const void *key
   return connectionError == nil;
 }
 
-- (BOOL)edo_shouldReceiveData:(id<EDOChannel>)channel {
-  EDOSocket *listenSocket = nil;
-  EDOServicePort *port = nil;
+- (BOOL)edo_finishRequestOnChannel:(id<EDOChannel>)channel sendError:(nullable NSError *)sendError {
+  BOOL isChannelValid = channel.valid;
+  BOOL shouldContinue = NO;
   @synchronized(self) {
-    listenSocket = _listenSocket;
-    port = _port;
+    [_inFlightChannels removeObject:channel];
+    if (!sendError && !_invalidated && isChannelValid) {
+      // When _listenSocket is nil and port is 0, this is a Mac host service registered to an iOS
+      // device; keep receiving while the service and channel stay valid.
+      if (!_listenSocket && _port.port == 0) {
+        shouldContinue = YES;
+      } else {
+        shouldContinue = _listenSocket.valid;
+      }
+    }
+    if (!shouldContinue) {
+      [_channelHandlers removeObjectForKey:channel];
+    }
   }
-  // If listenSocket is nil and port number is 0, it indicates a service on Mac for iOS device.
-  if (!listenSocket && port.port == 0) {
-    return channel.isValid;
-  }
-  return channel.isValid && listenSocket.valid;
+  return shouldContinue;
 }
 
 @end
+
+static void EDOCollectSelectorNamesFromProtocol(Protocol *protocol,
+                                                NSMutableSet<NSString *> *visitedProtocolNames,
+                                                NSMutableSet<NSString *> *selectorNames) {
+  if (!protocol || protocol_isEqual(protocol, @protocol(NSObject))) {
+    return;
+  }
+  const char *rawProtocolName = protocol_getName(protocol);
+  NSString *protocolName = rawProtocolName ? [NSString stringWithUTF8String:rawProtocolName] : nil;
+  if (protocolName.length == 0 || [visitedProtocolNames containsObject:protocolName]) {
+    return;
+  }
+  [visitedProtocolNames addObject:protocolName];
+
+  static const struct {
+    BOOL isRequired;
+    BOOL isInstance;
+  } kMethodBuckets[] = {
+      {YES, YES},
+      {NO, YES},
+      {YES, NO},
+      {NO, NO},
+  };
+  for (size_t i = 0; i < sizeof(kMethodBuckets) / sizeof(kMethodBuckets[0]); ++i) {
+    unsigned int methodCount = 0;
+    struct objc_method_description *methods = protocol_copyMethodDescriptionList(
+        protocol, kMethodBuckets[i].isRequired, kMethodBuckets[i].isInstance, &methodCount);
+    if (methods != NULL) {
+      for (unsigned int j = 0; j < methodCount; ++j) {
+        if (methods[j].name != NULL) {
+          NSString *selectorName = NSStringFromSelector(methods[j].name);
+          if (selectorName.length > 0) {
+            [selectorNames addObject:selectorName];
+          }
+        }
+      }
+      free(methods);
+    }
+  }
+
+  unsigned int adoptedCount = 0;
+  Protocol *__unsafe_unretained *adoptedProtocols =
+      protocol_copyProtocolList(protocol, &adoptedCount);
+  if (adoptedProtocols != NULL) {
+    for (unsigned int i = 0; i < adoptedCount; ++i) {
+      EDOCollectSelectorNamesFromProtocol(adoptedProtocols[i], visitedProtocolNames, selectorNames);
+    }
+    free(adoptedProtocols);
+  }
+}
+
+NSSet<NSString *> *EDOSelectorNamesFromProtocol(Protocol *_Nullable protocol) {
+  if (!protocol) {
+    return [NSSet set];
+  }
+  NSMutableSet<NSString *> *visitedProtocolNames = [NSMutableSet set];
+  NSMutableSet<NSString *> *selectorNames = [NSMutableSet set];
+  EDOCollectSelectorNamesFromProtocol(protocol, visitedProtocolNames, selectorNames);
+  return [selectorNames copy];
+}

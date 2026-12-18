@@ -20,6 +20,8 @@
 #include <objc/runtime.h>
 
 #import "Service/Sources/EDOObject+Private.h"
+#import "Service/Sources/EDORuntimeUtils.h"
+#import "Service/Sources/NSKeyedUnarchiver+EDOAdditions.h"
 
 @class EDOServicePort;
 
@@ -96,7 +98,9 @@ static BOOL HasStructReturnForBlock(id block) {
   return (blockHeader->flags & EDOBlockFlagsHasStret) != 0;
 }
 
-@implementation EDOBlockObject
+@implementation EDOBlockObject {
+  BOOL _returnsStruct;
+}
 
 + (BOOL)supportsSecureCoding {
   return YES;
@@ -146,10 +150,23 @@ static BOOL HasStructReturnForBlock(id block) {
 }
 
 - (instancetype)initWithCoder:(NSCoder *)aDecoder {
+  if (aDecoder.edo_restricted) {
+    self = nil;
+    [NSException raise:NSInvalidUnarchiveOperationException
+                format:@"EDOBlockObject is not allowed on a restricted service."];
+  }
   self = [super initWithCoder:aDecoder];
   if (self) {
+    // Keep local = YES until -awakeAfterUsingCoder: builds the block descriptor so a malformed
+    // remote block never sends a release request during -dealloc.
+    self.local = YES;
     _signature = [aDecoder decodeObjectOfClass:[NSString class]
                                         forKey:kEDOBlockObjectCoderSignatureKey];
+    if (!EDOObjectIsInstanceOfClass(_signature, [NSString class]) || !_signature.UTF8String) {
+      self = nil;
+      [NSException raise:NSInvalidUnarchiveOperationException
+                  format:@"EDOBlockObject is missing a valid signature."];
+    }
     _returnsStruct = [aDecoder decodeBoolForKey:kEDOBlockObjectCoderHasStretKey];
   }
   return self;
@@ -158,15 +175,20 @@ static BOOL HasStructReturnForBlock(id block) {
 - (void)encodeWithCoder:(NSCoder *)aCoder {
   [super encodeWithCoder:aCoder];
   [aCoder encodeObject:self.signature forKey:kEDOBlockObjectCoderSignatureKey];
-  [aCoder encodeBool:self.returnsStruct forKey:kEDOBlockObjectCoderHasStretKey];
+  [aCoder encodeBool:_returnsStruct forKey:kEDOBlockObjectCoderHasStretKey];
 }
 
 // Dispose the returned descriptor using DisposeDescriptor.
 static EDOBlockDescriptor *CreateDescriptorWithSignature(NSString *signature) {
+  const char *utf8Signature = signature.UTF8String;
+  if (!utf8Signature) {
+    [NSException raise:NSInvalidUnarchiveOperationException
+                format:@"EDOBlockObject is missing a valid signature."];
+  }
   EDOBlockDescriptor *newDescriptor = (EDOBlockDescriptor *)calloc(1, sizeof(EDOBlockDescriptor));
   // Note that we only do dispose because our block should never have a copy handler.
   newDescriptor->helper.dispose_helper = EDOBlockDisposeHelper;
-  newDescriptor->helper.signature = strdup([signature UTF8String]);
+  newDescriptor->helper.signature = strdup(utf8Signature);
   return newDescriptor;
 }
 
@@ -233,10 +255,12 @@ static void EDOBlockDisposeHelper(EDOBlockHeader *src) {
 
   header->invoke = (void (*)(void))_objc_msgForward;
 #if !defined(__arm64__)
-  if (self.returnsStruct) {
+  if (_returnsStruct) {
     header->invoke = (void (*)(void))_objc_msgForward_stret;
   }
 #endif
+
+  self.local = NO;
 
   // Swap the ownership: the unarchiver retains `self` and autoreleases the `dummyOnHeap` block.
   // Here we capture self within the `dummyOnHeap` block, and replace `self` with the `dummyOnHeap`

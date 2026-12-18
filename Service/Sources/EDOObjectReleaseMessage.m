@@ -88,6 +88,9 @@ static NSString *const kEDOObjectReleaseCoderCountedReleaseKey = @"countedReleas
 
 + (EDORequestHandler)requestHandler {
   return ^(EDOServiceRequest *request, EDOHostService *service) {
+    if (service.restricted) {
+      return [[EDOServiceResponse alloc] initWithMessageID:request.messageID];
+    }
     EDOObjectReleaseRequest *releaseRequest = (EDOObjectReleaseRequest *)request;
     EDOPointerType edoRemoteAddress = releaseRequest.remoteAddress;
     if (releaseRequest.weaklyReferenced) {

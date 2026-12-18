@@ -18,7 +18,7 @@
 
 #import <TargetConditionals.h>
 
-/** The device identifer for the host that @c EDOHostPort targets to . */
+/** The device identifier for the host that @c EDOHostPort targets to . */
 static NSString *const kEDOHostPortHostIdentifier = @"host";
 
 static NSString *const kEDOHostPortCoderPortKey = @"port";
@@ -134,11 +134,6 @@ typedef struct EDOHostPortData_s {
 }
 
 - (instancetype)initWithCoder:(NSCoder *)aDecoder {
-  NSData *data = [aDecoder decodeDataObject];
-  if (data) {
-    return [self initWithData:data];
-  }
-
   self = [super init];
   if (self) {
     _port = (UInt16)[aDecoder decodeIntForKey:kEDOHostPortCoderPortKey];
@@ -210,8 +205,6 @@ typedef struct EDOHostPortData_s {
 #pragma mark - NSSecureCoding
 
 - (void)encodeWithCoder:(NSCoder *)aCoder {
-  [aCoder encodeDataObject:self.data];
-  // TODO(haowoo): Remove below once all the compatible issues are resolved.
   [aCoder encodeInteger:self.port forKey:kEDOHostPortCoderPortKey];
   [aCoder encodeObject:self.name forKey:kEDOHostPortCoderNameKey];
   [aCoder encodeObject:self.deviceSerialNumber forKey:kEDOHostPortCoderDeviceSerialKey];

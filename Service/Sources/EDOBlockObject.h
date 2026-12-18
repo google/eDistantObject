@@ -30,10 +30,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface EDOBlockObject : EDOObject
 
 /** The signature for the underlying block object. */
-@property(nonatomic) NSString *signature;
-
-/** If the block returns data structures. */
-@property(nonatomic, assign) BOOL returnsStruct;
+@property(nonatomic, readonly) NSString *signature;
 
 /** Check if the given @c object is a block. */
 + (BOOL)isBlock:(id)object;

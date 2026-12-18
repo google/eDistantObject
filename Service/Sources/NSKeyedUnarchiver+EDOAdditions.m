@@ -16,6 +16,30 @@
 
 #import "Service/Sources/NSKeyedUnarchiver+EDOAdditions.h"
 
+#include <objc/runtime.h>
+
+#import "Service/Sources/EDORuntimeUtils.h"
+
+static const char kEDORestrictedAllowedSelectorsKey;
+
+@implementation NSCoder (EDORestrictedDecoding)
+
+- (BOOL)edo_isRestricted {
+  return objc_getAssociatedObject(self, &kEDORestrictedAllowedSelectorsKey) != nil;
+}
+
+- (BOOL)edo_allowsSelectorName:(nullable NSString *)selectorName {
+  NSSet<NSString *> *allowedSelectorNames =
+      objc_getAssociatedObject(self, &kEDORestrictedAllowedSelectorsKey);
+  if (!allowedSelectorNames) {
+    return YES;
+  }
+  return EDOObjectIsInstanceOfClass(selectorName, [NSString class]) &&
+         [allowedSelectorNames containsObject:selectorName];
+}
+
+@end
+
 @implementation NSKeyedUnarchiver (EDOAdditions)
 
 + (id)edo_unarchiveObjectWithData:(NSData *)data {
@@ -41,6 +65,28 @@
   }
 #endif
   return [NSKeyedUnarchiver unarchivedObjectOfClass:[NSObject class] fromData:data error:nil];
+}
+
++ (nullable id)edo_unarchiveObjectOfClasses:(NSSet<Class> *)allowedClasses
+                                   fromData:(NSData *)data
+                       allowedSelectorNames:(NSSet<NSString *> *)allowedSelectorNames {
+  NSParameterAssert(allowedSelectorNames);
+  NSSet<NSString *> *effectiveAllowedSelectorNames =
+      allowedSelectorNames ? [allowedSelectorNames copy] : [NSSet set];
+  NSError *error = nil;
+  NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data
+                                                                              error:&error];
+  if (!unarchiver) {
+    [NSException raise:NSInvalidUnarchiveOperationException
+                format:@"Failed to initialize unarchiver: %@", error];
+  }
+  objc_setAssociatedObject(unarchiver, &kEDORestrictedAllowedSelectorsKey,
+                           effectiveAllowedSelectorNames, OBJC_ASSOCIATION_COPY_NONATOMIC);
+  unarchiver.decodingFailurePolicy = NSDecodingFailurePolicyRaiseException;
+  unarchiver.requiresSecureCoding = YES;
+  id object = [unarchiver decodeObjectOfClasses:allowedClasses forKey:NSKeyedArchiveRootObjectKey];
+  [unarchiver finishDecoding];
+  return object;
 }
 
 @end

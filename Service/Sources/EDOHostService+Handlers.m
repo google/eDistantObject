@@ -26,23 +26,38 @@
 
 @implementation EDOHostService (Handlers)
 
-+ (NSDictionary *)handlers {
-  static NSMutableDictionary *handlers;
++ (NSSet<Class> *)requestClasses {
+  static NSSet<Class> *requestClasses;
   static dispatch_once_t onceToken;
   dispatch_once(&onceToken, ^{
-    handlers = [[NSMutableDictionary alloc] init];
-    NSArray *requestClasses = @[
-      [EDOClassRequest class],
-      [EDOInvocationRequest class],
-      [EDOMethodSignatureRequest class],
-      [EDOObjectAliveRequest class],
-      [EDOObjectRequest class],
-      [EDOObjectReleaseRequest class],
-    ];
+    requestClasses =
+        [self.restrictedRequestClasses setByAddingObject:[EDOObjectAliveRequest class]];
+  });
+  return requestClasses;
+}
 
-    [requestClasses enumerateObjectsUsingBlock:^(Class clz, NSUInteger idx, BOOL *stop) {
-      handlers[NSStringFromClass(clz)] = [clz requestHandler];
-    }];
++ (NSSet<Class> *)restrictedRequestClasses {
+  static NSSet<Class> *restrictedRequestClasses;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    restrictedRequestClasses =
+        [NSSet setWithObjects:[EDOClassRequest class], [EDOInvocationRequest class],
+                              [EDOMethodSignatureRequest class], [EDOObjectRequest class],
+                              [EDOObjectReleaseRequest class], nil];
+  });
+  return restrictedRequestClasses;
+}
+
++ (NSDictionary<NSString *, EDORequestHandler> *)handlers {
+  static NSDictionary<NSString *, EDORequestHandler> *handlers;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    NSMutableDictionary<NSString *, EDORequestHandler> *mutableHandlers =
+        [[NSMutableDictionary alloc] init];
+    for (Class clz in self.requestClasses) {
+      mutableHandlers[NSStringFromClass(clz)] = [clz requestHandler];
+    }
+    handlers = [mutableHandlers copy];
   });
   return handlers;
 }
